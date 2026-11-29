@@ -623,9 +623,64 @@ class CloudflareShortLinkManager:
         return True, resolved_base
 
 
+    def hot_swap_manual_links_to_cloudflare(
+        self,
+        manual_links_path: Path = DATA_DIR / "manual_affiliate_links.json",
+    ) -> Tuple[bool, str, int]:
+        """
+        Hot-Swap CLI Helper (v2.0):
+        Reads ALL SKUs in `data/manual_affiliate_links.json` (including already-PUBLISHED old videos),
+        updates their `target_url` in `data/short_links_registry.json`, safely merges with Cloudflare
+        Edge `ROUTES`, and deploys live in <1s without editing any YouTube/Facebook comments.
+        """
+        if not manual_links_path.exists():
+            return False, f"Không tìm thấy {manual_links_path}", 0
+        try:
+            manual_data = json.loads(manual_links_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return False, f"Lỗi đọc {manual_links_path}: {exc}", 0
+
+        items = manual_data.get("items") if isinstance(manual_data, dict) else {}
+        if not isinstance(items, dict):
+            return False, "Định dạng `items` trong manual_affiliate_links.json không hợp lệ.", 0
+
+        updated_count = 0
+        for sku_key, rec in items.items():
+            if not isinstance(rec, dict):
+                continue
+            short_link = str(rec.get("short_link") or "").strip()
+            if not short_link.startswith(("https://s.shopee.vn/", "https://shope.ee/")):
+                continue
+            p_slug, m_slug = self.register_sku_routes(
+                sku_key=str(sku_key),
+                brand=str(rec.get("brand") or ""),
+                model_code=str(rec.get("model_code") or ""),
+                product_name_vi=str(rec.get("product_name_vi") or sku_key),
+                shop_name=str(rec.get("shop_name") or ""),
+                primary_shopee_affiliate_url=short_link,
+                backup_mall_affiliate_url=str(rec.get("mall_search_affiliate_link") or ""),
+            )
+            if p_slug:
+                rec["cf_primary_slug"] = p_slug
+            if m_slug:
+                rec["cf_mall_slug"] = m_slug
+            updated_count += 1
+
+        if updated_count == 0:
+            return False, "Không có link s.shopee.vn / shope.ee hợp lệ nào trong manual_affiliate_links.json.", 0
+
+        ok, msg = self.sync_to_cloudflare()
+        return ok, msg, updated_count
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync short links to Cloudflare Workers Edge Router.")
     parser.add_argument("--verify-only", action="store_true", help="Print current short link registry status.")
+    parser.add_argument(
+        "--hotswap",
+        action="store_true",
+        help="Hot-swap all links from data/manual_affiliate_links.json (including old PUBLISHED videos) to Cloudflare Edge.",
+    )
     args = parser.parse_args()
 
     mgr = CloudflareShortLinkManager()
@@ -637,6 +692,11 @@ def main() -> int:
             flush=True,
         )
         return 0
+
+    if args.hotswap:
+        ok, msg, count = mgr.hot_swap_manual_links_to_cloudflare()
+        print(f"[CLOUDFLARE HOT-SWAP] ok={ok} | updated_skus={count} | {msg}", flush=True)
+        return 0 if ok else 1
 
     ok, msg = mgr.sync_to_cloudflare()
     print(f"[CLOUDFLARE SYNC] ok={ok} | {msg}", flush=True)

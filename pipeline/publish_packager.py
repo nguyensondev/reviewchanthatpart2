@@ -172,6 +172,33 @@ def _format_mm_ss(seconds: float) -> str:
     return f"{mins}:{secs:02d}"
 
 
+def _is_trusted_shopee_csv_offer(offer: AffiliateListingMatch, brand: str) -> bool:
+    """
+    Trusted Shop Gate (v2.0) for Tier 2 (`data/affiliate_csv/*.csv`):
+      - Rejects ambiguous multi-variant bait listings (`is_ambiguous_listing == True`).
+      - Accepts ONLY if shop is an Official/Mall/Flagship/Chính Hãng store
+        (or brand-matched `<brand> + store/vn`), OR has proven real sales
+        (`>= 100` sold, or `>= 50` sold for high-ticket items `>= 1,000,000 VND`).
+      - Otherwise returns False so the SKU falls back cleanly to Tier 3 (`&sortBy=sales&minPrice=...`).
+    """
+    if offer.is_ambiguous_listing:
+        return False
+
+    shop_norm = re.sub(r"\s+", " ", (offer.shop_name or "").lower()).strip()
+    brand_norm = re.sub(r"[^a-z0-9]+", "", (brand or "").lower())
+    shop_alnum = re.sub(r"[^a-z0-9]+", "", shop_norm)
+
+    strong_official_markers = ("official", "mall", "flagship", "chính hãng", "chinh hang")
+    is_official_shop = any(m in shop_norm for m in strong_official_markers)
+    if not is_official_shop and len(brand_norm) >= 3 and brand_norm in shop_alnum:
+        if any(m in shop_norm for m in ("store", "vn", "vietnam", "việt nam")):
+            is_official_shop = True
+
+    min_sales = 50 if (offer.price_vnd or 0) >= 1_000_000 else 100
+    has_proven_sales = (offer.sales_count or 0) >= min_sales
+    return is_official_shop or has_proven_sales
+
+
 def _build_shopee_search_urls(
     brand: str,
     model_code: Optional[str],
@@ -304,18 +331,19 @@ class PublishPackager:
                 )
             )
 
-        if not candidates:
+        # Trusted Shop Gate (v2.0): reject ambiguous listings and low-trust shops -> fallback to Tier 3
+        trusted_candidates = [m for m in candidates if _is_trusted_shopee_csv_offer(m, brand)]
+        if not trusted_candidates:
             return None
 
-        candidates.sort(
+        trusted_candidates.sort(
             key=lambda m: (
                 0 if m.match_confidence == "EXACT_MODEL" else 1,
-                0 if not m.is_ambiguous_listing else 1,
-                -m.commission_amount_vnd,
                 -m.sales_count,
+                -m.commission_amount_vnd,
             )
         )
-        return candidates[0]
+        return trusted_candidates[0]
 
     def _resolve_sku_affiliate_item(
         self,
@@ -1115,9 +1143,9 @@ class PublishPackager:
             )
             if (not short_link or is_tier3_search) and brand:
                 try:
-                    csv_match = self.csv_index.match_sku(
+                    csv_match = self._match_from_csv_index(
                         brand=brand,
-                        model_code=model_code or None,
+                        model_code=model_code,
                         product_name_vi=product_name_vi,
                     )
                     if csv_match and csv_match.short_link:
