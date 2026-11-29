@@ -172,26 +172,21 @@ def _format_mm_ss(seconds: float) -> str:
     return f"{mins}:{secs:02d}"
 
 
-def _build_shopee_search_urls(brand: str, model_code: Optional[str], product_name_vi: str) -> tuple[str, str, str]:
-    """Build clean search keyword + Shopee Mall & Shopee All search URLs for 1-click product lookup."""
-    clean_brand = re.sub(r"\s+", " ", (brand or "").replace("_", " ")).strip()
-    clean_model = re.sub(r"[_]+", " ", (model_code or ""))
-    clean_model = re.sub(r"\b(?:series|general)\b", "", clean_model, flags=re.IGNORECASE)
-    clean_model = re.sub(r"\s+", " ", clean_model).strip(" -")
-    if clean_brand and clean_model and clean_model.lower().startswith(clean_brand.lower()):
-        kw = clean_model
-    elif clean_brand and clean_model:
-        kw = f"{clean_brand} {clean_model}"
-    elif clean_brand:
-        short_func = " ".join((product_name_vi or "").split()[:5])
-        kw = f"{clean_brand} {short_func}".strip()
-    else:
-        kw = (product_name_vi or "gia dụng chính hãng").strip()
+def _build_shopee_search_urls(
+    brand: str,
+    model_code: Optional[str],
+    product_name_vi: str,
+    estimated_price_vnd: Optional[int] = None,
+) -> tuple[str, str, str]:
+    """Delegate to the single shared Top-Sales + anti-accessory `minPrice` Shopee search URL builder."""
+    from pipeline.shopee_browser_link_resolver import build_shopee_search_urls
 
-    encoded = urllib.parse.quote_plus(kw)
-    mall_url = f"https://shopee.vn/mall/search?keyword={encoded}"
-    all_url = f"https://shopee.vn/search?keyword={encoded}"
-    return kw, mall_url, all_url
+    return build_shopee_search_urls(
+        brand=brand,
+        model_code=model_code,
+        product_name_vi=product_name_vi,
+        estimated_price_vnd=estimated_price_vnd,
+    )
 
 
 class PublishPackager:
@@ -338,7 +333,9 @@ class PublishPackager:
             self.sku_registry.resolve_sku_key_by_candidate_id(candidate_id)
             or normalize_sku_key(brand, model_code, candidate_id)
         )
-        kw, mall_url, all_url = _build_shopee_search_urls(brand, model_code, product_name_vi)
+        kw, mall_url, all_url = _build_shopee_search_urls(
+            brand, model_code, product_name_vi, estimated_price_vnd=estimated_price_vnd
+        )
 
         manual_entry = manual_items.get(sku_key) or manual_items.get(candidate_id) or {}
         manual_short_link = str(manual_entry.get("short_link") or "").strip()
@@ -429,14 +426,16 @@ class PublishPackager:
                     product_name_vi=product_name_vi,
                     sub_id=f"{sku_key}_mall",
                     prefer_mall=use_mall,
+                    estimated_price_vnd=estimated_price_vnd,
                 )
             except Exception:
                 pass
 
         # Register clean slugs in data/short_links_registry.json for Cloudflare Edge Shortener
+        # Supports Tier 1 manual `s.shopee.vn/...`, Tier 2 CSV `s.shopee.vn/...`, and Tier 3 `an_redir` links.
         cf_mgr = CloudflareShortLinkManager()
         p_slug, m_slug = "", ""
-        if short_link.startswith("https://s.shopee.vn/an_redir"):
+        if short_link.startswith(("https://s.shopee.vn/", "https://shope.ee/")):
             p_slug, m_slug = cf_mgr.register_sku_routes(
                 sku_key=sku_key,
                 brand=brand,
@@ -1084,6 +1083,74 @@ class PublishPackager:
 
         return "\n".join(lines)
 
+    def _sync_hot_swap_routes_for_all_skus(
+        self,
+        manual_items: Dict[str, Any],
+        cf_mgr: CloudflareShortLinkManager,
+    ) -> int:
+        """
+        Hot-Swap Upgrade for ALL historical SKUs (including already-published older videos):
+          1. If a SKU in `manual_affiliate_links.json` currently uses a Tier 3 search fallback
+             (not manually pinned) and a fresh Tier 2 CSV product link is now available in
+             `data/affiliate_csv/`, upgrade it automatically.
+          2. Re-register every valid `s.shopee.vn/...` or `shope.ee/...` link into
+             `data/short_links_registry.json` so `cf_mgr.sync_to_cloudflare()` hot-swaps the
+             Cloudflare Edge redirect destination for old videos without editing any comments.
+        """
+        updated_count = 0
+        for sku_key, rec in manual_items.items():
+            if not isinstance(rec, dict):
+                continue
+            brand = str(rec.get("brand") or "").strip()
+            model_code = str(rec.get("model_code") or "").strip()
+            product_name_vi = str(rec.get("product_name_vi") or sku_key).strip()
+            shop_name = str(rec.get("shop_name") or "").strip()
+            short_link = str(rec.get("short_link") or "").strip()
+            mall_backup = str(rec.get("mall_search_affiliate_link") or "").strip()
+            link_source = str(rec.get("link_source") or "").strip()
+
+            # Upgrade Tier 3 search fallback automatically if a new Tier 2 CSV single-product offer arrived
+            is_tier3_search = (
+                "an_redir" in short_link and ("search" in short_link.lower()) and link_source != "MANUAL_JSON"
+            )
+            if (not short_link or is_tier3_search) and brand:
+                try:
+                    csv_match = self.csv_index.match_sku(
+                        brand=brand,
+                        model_code=model_code or None,
+                        product_name_vi=product_name_vi,
+                    )
+                    if csv_match and csv_match.short_link:
+                        short_link = csv_match.short_link
+                        rec["short_link"] = short_link
+                        rec["product_link"] = csv_match.product_link
+                        rec["shop_name"] = csv_match.shop_name or shop_name
+                        rec["verification_tier"] = "SHOPEE_CSV"
+                        rec["link_source"] = "SHOPEE_CSV"
+                        shop_name = rec["shop_name"]
+                except Exception:
+                    pass
+
+            if short_link.startswith(("https://s.shopee.vn/", "https://shope.ee/")):
+                try:
+                    p_slug, m_slug = cf_mgr.register_sku_routes(
+                        sku_key=sku_key,
+                        brand=brand,
+                        model_code=model_code,
+                        product_name_vi=product_name_vi,
+                        shop_name=shop_name,
+                        primary_shopee_affiliate_url=short_link,
+                        backup_mall_affiliate_url=mall_backup,
+                    )
+                    if p_slug:
+                        rec["cf_primary_slug"] = p_slug
+                    if m_slug:
+                        rec["cf_mall_slug"] = m_slug
+                    updated_count += 1
+                except Exception:
+                    continue
+        return updated_count
+
     def build_publish_pack(self) -> PublishManifestOutput:
         """
         Scan all `RENDERED` (unposted) videos in `data/video_registry.json`, resolve Official Shopee
@@ -1121,8 +1188,13 @@ class PublishPackager:
             packages.append(pkg)
             packages_by_id[pkg.script_id] = pkg
 
-        # If Cloudflare API Token is configured in .env, sync all registered slugs to Edge once and rebuild short URLs
+        # Hot-Swap Sync for ALL historical SKUs (including already-published older videos!):
+        # If the user pasted a Tier 1 link into `data/manual_affiliate_links.json` or dropped a Tier 2 CSV
+        # into `data/affiliate_csv/`, immediately update that SKU's Cloudflare route target_url without editing comments.
         cf_mgr = CloudflareShortLinkManager()
+        self._sync_hot_swap_routes_for_all_skus(manual_items, cf_mgr)
+
+        # If Cloudflare API Token is configured in .env, sync all registered slugs to Edge once and rebuild short URLs
         if cf_mgr.is_configured():
             try:
                 ok_cf, _ = cf_mgr.sync_to_cloudflare()

@@ -115,6 +115,116 @@ def build_shopee_an_redir_link(
     return canonical_url, an_redir_url
 
 
+_GENERIC_MODEL_TOKENS = {
+    "mini",
+    "pro",
+    "plus",
+    "max",
+    "lite",
+    "ultra",
+    "air",
+    "v2",
+    "v3",
+    "gen",
+    "gen2",
+    "gen3",
+    "2",
+    "3",
+    "new",
+}
+
+
+def clean_shopee_search_keyword(
+    brand: str,
+    model_code: Optional[str],
+    product_name_vi: str,
+) -> str:
+    """
+    Build a clean, high-recall Shopee search keyword:
+      1. Replace `_` and `-` with spaces (preserving `&` / `+` in brand names like `Lock&Lock`, `BLACK+DECKER`).
+      2. Strip generic placeholder words (`series`, `general`).
+      3. Deduplicate `brand` prefix case-insensitively (e.g. `Hagibis` + `HAGIBIS-MAG-LED` -> `Hagibis MAG LED`).
+      4. Append 2–3 short Vietnamese functional words ONLY when `model_code` is empty or too generic/short.
+    """
+    clean_brand = re.sub(r"[_]+", " ", (brand or "")).strip()
+    clean_brand = re.sub(r"\s+", " ", clean_brand)
+
+    raw_model = re.sub(r"[_\-]+", " ", (model_code or ""))
+    raw_model = re.sub(r"\b(?:series|general)\b", "", raw_model, flags=re.IGNORECASE)
+    clean_model = re.sub(r"\s+", " ", raw_model).strip(" -_")
+
+    # Normalize brand for prefix comparison (also handle hyphenated brands like Scotch-Brite)
+    brand_cmp = re.sub(r"[_\-]+", " ", clean_brand).lower().strip()
+    model_cmp = clean_model.lower()
+
+    if clean_brand and clean_model:
+        if model_cmp == brand_cmp:
+            kw_core = clean_brand
+            clean_model = ""
+        elif model_cmp.startswith(brand_cmp + " "):
+            kw_core = f"{clean_brand} {clean_model[len(brand_cmp):].strip()}".strip()
+        else:
+            kw_core = f"{clean_brand} {clean_model}".strip()
+    elif clean_brand:
+        kw_core = clean_brand
+    else:
+        kw_core = clean_model
+
+    # Append 2–3 functional Vietnamese words ONLY when model is missing, < 3 chars, or purely generic
+    model_tokens = [t.lower() for t in clean_model.split() if t]
+    needs_func_hint = (
+        not clean_model
+        or len(clean_model) < 3
+        or (len(model_tokens) == 1 and model_tokens[0] in _GENERIC_MODEL_TOKENS)
+    )
+    if needs_func_hint and product_name_vi:
+        existing_lower = set(re.sub(r"[^\wÀ-ỹ]+", " ", kw_core.lower()).split())
+        func_words: List[str] = []
+        for tok in re.sub(r"[()\[\],.;:!?]+", " ", product_name_vi).split():
+            low = tok.lower()
+            if low in existing_lower or low in ("chính", "hãng", "cao", "cấp"):
+                continue
+            func_words.append(tok)
+            if len(func_words) >= 3:
+                break
+        if func_words:
+            kw_core = f"{kw_core} {' '.join(func_words)}".strip()
+
+    return re.sub(r"\s+", " ", kw_core).strip() or (product_name_vi or "gia dụng chính hãng").strip()
+
+
+def compute_shopee_min_price_vnd(estimated_price_vnd: Optional[int]) -> Optional[int]:
+    """
+    Compute a safe `minPrice` floor (~35% of SKU price, rounded to 10k VND) for `&sortBy=sales`
+    so cheap accessories / HEPA filters / brush heads (20k–50k) NEVER hijack top-sales results.
+    Returns `None` for budget items under 150,000 VND.
+    """
+    if not estimated_price_vnd or int(estimated_price_vnd) < 150_000:
+        return None
+    raw_floor = int(estimated_price_vnd) * 0.35
+    rounded = int(round(raw_floor / 10_000.0) * 10_000)
+    return max(50_000, rounded)
+
+
+def build_shopee_search_urls(
+    brand: str,
+    model_code: Optional[str],
+    product_name_vi: str,
+    estimated_price_vnd: Optional[int] = None,
+) -> Tuple[str, str, str]:
+    """
+    Build `(clean_keyword, shopee_mall_search_url, shopee_all_search_url)` sorted by Top Sales (`&sortBy=sales`)
+    with automatic anti-accessory `minPrice` floor when `estimated_price_vnd >= 150_000`.
+    """
+    kw = clean_shopee_search_keyword(brand, model_code, product_name_vi)
+    encoded_kw = urllib.parse.quote_plus(kw)
+    min_price = compute_shopee_min_price_vnd(estimated_price_vnd)
+    price_qs = f"&minPrice={min_price}" if min_price else ""
+    mall_url = f"https://shopee.vn/mall/search?keyword={encoded_kw}&sortBy=sales{price_qs}"
+    all_url = f"https://shopee.vn/search?keyword={encoded_kw}&sortBy=sales{price_qs}"
+    return kw, mall_url, all_url
+
+
 def build_shopee_mall_search_an_redir_link(
     brand: str,
     model_code: str,
@@ -122,32 +232,20 @@ def build_shopee_mall_search_an_redir_link(
     affiliate_id: str = DEFAULT_SHOPEE_AFFILIATE_ID,
     sub_id: str = "",
     prefer_mall: bool = True,
+    estimated_price_vnd: Optional[int] = None,
 ) -> Tuple[str, str]:
     """
-    Build a 100% never-out-of-stock, never-rogue-seller Shopee Mall Search Affiliate link
-    via `https://s.shopee.vn/an_redir`.
-    Returns `(origin_mall_search_url, s_shopee_vn_mall_affiliate_link)`.
+    Build a 100% never-out-of-stock, Top-Sales sorted Shopee Search Affiliate link
+    via `https://s.shopee.vn/an_redir` (with anti-accessory `minPrice` floor when price is known).
+    Returns `(origin_search_url, s_shopee_vn_affiliate_link)`.
     """
-    clean_brand = re.sub(r"\s+", " ", (brand or "").replace("_", " ")).strip()
-    clean_model = re.sub(r"[_]+", " ", (model_code or ""))
-    clean_model = re.sub(r"\b(?:series|general)\b", "", clean_model, flags=re.IGNORECASE)
-    clean_model = re.sub(r"\s+", " ", clean_model).strip(" -")
-    # Avoid duplicating brand if model_code already starts with brand
-    if clean_brand and clean_model and clean_model.lower().startswith(clean_brand.lower()):
-        kw = clean_model
-    elif clean_brand and clean_model:
-        kw = f"{clean_brand} {clean_model}".strip()
-    elif clean_brand:
-        short_func = " ".join((product_name_vi or "").split()[:4])
-        kw = f"{clean_brand} {short_func}".strip()
-    else:
-        kw = (product_name_vi or "gia dụng chính hãng").strip()
-
-    encoded_kw = urllib.parse.quote_plus(kw)
-    if prefer_mall:
-        origin_url = f"https://shopee.vn/mall/search?keyword={encoded_kw}"
-    else:
-        origin_url = f"https://shopee.vn/search?keyword={encoded_kw}"
+    _, mall_url, all_url = build_shopee_search_urls(
+        brand=brand,
+        model_code=model_code,
+        product_name_vi=product_name_vi,
+        estimated_price_vnd=estimated_price_vnd,
+    )
+    origin_url = mall_url if prefer_mall else all_url
 
     clean_sub = re.sub(r"[^a-zA-Z0-9_-]", "", sub_id or "")[:32] or "mallsearch"
     encoded_origin = urllib.parse.quote(origin_url, safe="")
@@ -314,7 +412,7 @@ class ShopeeAutoAffiliateResolver:
         prefer_mall = bool(brand_wl.get("prefer_mall_search", False)) if brand_wl else False
         verified_sku_map = (brand_wl.get("verified_sku_items") or {}) if brand_wl else {}
 
-        # Always build the never-out-of-stock Shopee Mall Search Affiliate Link
+        # Always build the never-out-of-stock Top-Sales Shopee Search Affiliate Link
         mall_origin_url, mall_an_redir_url = build_shopee_mall_search_an_redir_link(
             brand=brand,
             model_code=model_code,
@@ -322,6 +420,7 @@ class ShopeeAutoAffiliateResolver:
             affiliate_id=self.affiliate_id,
             sub_id=f"{sku_key}_mall",
             prefer_mall=prefer_mall,
+            estimated_price_vnd=estimated_price_vnd,
         )
         mall_verified = verify_an_redir_attribution(mall_an_redir_url, affiliate_id=self.affiliate_id)
 
