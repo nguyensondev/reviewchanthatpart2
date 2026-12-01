@@ -6,13 +6,16 @@ pipeline stage (`M0..M5`), enforcing Criterion #1 (Strict Black-Box Module Indep
 """
 from __future__ import annotations
 
+import base64
 import csv
 import glob
 import re
 import shutil
+import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import httpx
 from bs4 import BeautifulSoup
@@ -695,10 +698,43 @@ class AffiliateCSVRepository:
         return matches[:5]
 
 
+def _resolve_ca_bundle_safe() -> Union[str, bool]:
+    """Resolve `config/cacert.pem` or `certifi` CA bundle for macOS Big Sur 11.4 SSL safety."""
+    local_ca = PROJECT_ROOT / "config" / "cacert.pem"
+    if local_ca.exists() and local_ca.stat().st_size > 10_000:
+        return str(local_ca)
+    try:
+        import certifi
+        return certifi.where()
+    except Exception:
+        return True
+
+
+def _decode_bing_redirect_url(href: str) -> str:
+    """Offline decode Bing `ck/a?!&&u=a1<base64>` redirect URL without touching destination host."""
+    m = re.search(r"[?&]u=a1([A-Za-z0-9_-]+)", href or "")
+    if m:
+        b64 = m.group(1)
+        b64 += "=" * (-len(b64) % 4)
+        try:
+            return base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+    return href or ""
+
+
+def _decode_yahoo_redirect_url(href: str) -> str:
+    """Offline decode Yahoo `/RU=<encoded_url>/` redirect URL without touching destination host."""
+    m = re.search(r"/RU=([^/]+)/", href or "")
+    if m:
+        return urllib.parse.unquote(m.group(1))
+    return urllib.parse.unquote(href or "")
+
+
 def search_duckduckgo_web(queries: List[str], max_results_per_query: int = 5) -> List[Dict[str, str]]:
-    """Zero-quota open-web search via DuckDuckGo HTML endpoint."""
+    """Zero-quota open-web search via DuckDuckGo HTML endpoint (SSL-safe on macOS Big Sur 11.4)."""
     results: List[Dict[str, str]] = []
-    seen_urls = set()
+    seen_urls: set[str] = set()
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -706,8 +742,11 @@ def search_duckduckgo_web(queries: List[str], max_results_per_query: int = 5) ->
         ),
         "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
     }
-    with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
-        for q in queries:
+    ca_verify = _resolve_ca_bundle_safe()
+    with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers, verify=ca_verify) as client:
+        for idx, q in enumerate(queries):
+            if idx > 0:
+                time.sleep(0.45)
             try:
                 resp = client.post("https://html.duckduckgo.com/html/", data={"q": q, "kl": "vn-vi"})
                 if resp.status_code != 200:
@@ -732,3 +771,97 @@ def search_duckduckgo_web(queries: List[str], max_results_per_query: int = 5) ->
             except Exception:
                 continue
     return results
+
+
+def search_open_web_multi_engine(
+    queries: List[str],
+    max_results_per_query: int = 8,
+    target_domain_filter: str = "",
+) -> List[Dict[str, str]]:
+    """
+    Zero-API-quota, Zero-Shopee-Touch Multi-Engine Open-Web Search:
+      1. DuckDuckGo HTML (`html.duckduckgo.com`)
+      2. Bing Web Search (`www.bing.com/search` with offline `ck/a` base64 URL decoding)
+      3. Yahoo VN Search (`vn.search.yahoo.com/search` with offline `/RU=` URL decoding — fallback)
+    STRICT SAFETY RULE: Only queries search engines; NEVER sends HTTP requests to `shopee.vn` or `s.shopee.vn`.
+    """
+    combined: List[Dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _add_hit(q_str: str, title_str: str, snippet_str: str, raw_url: str) -> bool:
+        clean_u = urllib.parse.unquote(raw_url or "").strip()
+        if not title_str or not clean_u:
+            return False
+        if target_domain_filter and target_domain_filter.lower() not in clean_u.lower():
+            return False
+        dedup_key = clean_u.split("?")[0].rstrip("/")
+        if dedup_key in seen_urls:
+            return False
+        seen_urls.add(dedup_key)
+        combined.append({"query": q_str, "title": title_str, "snippet": snippet_str, "url": raw_url.strip()})
+        return True
+
+    # Engine 1: DuckDuckGo HTML
+    for r in search_duckduckgo_web(queries, max_results_per_query=max_results_per_query):
+        _add_hit(r.get("query", ""), r.get("title", ""), r.get("snippet", ""), r.get("url", ""))
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+    }
+    ca_verify = _resolve_ca_bundle_safe()
+
+    # Engine 2: Bing Web Search (complements DDG on deep Shopee VN `-i.<shop_id>.<item_id>` slugs)
+    with httpx.Client(timeout=9.0, follow_redirects=True, headers=headers, verify=ca_verify) as client:
+        for idx, q in enumerate(queries):
+            if idx > 0:
+                time.sleep(0.35)
+            try:
+                resp_b = client.get(
+                    "https://www.bing.com/search",
+                    params={"q": q, "setlang": "vi", "cc": "VN"},
+                )
+                if resp_b.status_code == 200:
+                    soup_b = BeautifulSoup(resp_b.text, "html.parser")
+                    count_b = 0
+                    for li in soup_b.select("li.b_algo"):
+                        a_el = li.select_one("h2 a[href]")
+                        if not a_el:
+                            continue
+                        real_href = _decode_bing_redirect_url(a_el.get("href", ""))
+                        title_txt = a_el.get_text(" ", strip=True)
+                        p_el = li.select_one("p")
+                        snip_txt = p_el.get_text(" ", strip=True) if p_el else ""
+                        if _add_hit(q, title_txt, snip_txt, real_href):
+                            count_b += 1
+                            if count_b >= max_results_per_query:
+                                break
+            except Exception:
+                continue
+
+        # Engine 3: Yahoo VN Search fallback only if DDG + Bing returned sparse hits (< 3)
+        if len(combined) < 3:
+            for idx, q in enumerate(queries[:2]):
+                if idx > 0:
+                    time.sleep(0.45)
+                try:
+                    resp_y = client.get("https://vn.search.yahoo.com/search", params={"p": q})
+                    if resp_y.status_code == 200:
+                        soup_y = BeautifulSoup(resp_y.text, "html.parser")
+                        count_y = 0
+                        for a_el in soup_y.select("a[href]"):
+                            real_href = _decode_yahoo_redirect_url(a_el.get("href", ""))
+                            if "yahoo.com" in real_href:
+                                continue
+                            title_txt = a_el.get_text(" ", strip=True)
+                            if _add_hit(q, title_txt, "", real_href):
+                                count_y += 1
+                                if count_y >= max_results_per_query:
+                                    break
+                except Exception:
+                    continue
+
+    return combined

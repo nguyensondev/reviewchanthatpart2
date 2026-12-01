@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import unicodedata
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,6 +29,7 @@ from pipeline.core_resilience import atomic_write_json, safe_load_json
 from pipeline.shared_utils import (
     detect_ambiguous_listing as _detect_ambiguous_listing,
     search_duckduckgo_web,
+    search_open_web_multi_engine,
     strip_accents as _strip_accents,
 )
 
@@ -45,22 +47,85 @@ SHOPEE_ITEM_URL_PATTERNS = [
     re.compile(r"shopee\.vn/opaanlp/(\d+)/(\d+)"),
 ]
 
+SHOPEE_MALL_SHOP_ID_QUERY_RE = re.compile(r"shopee\.vn/mall/search\?[^#]*?\bshop=(\d+)", re.IGNORECASE)
+SHOPEE_USERNAME_ITEM_RE = re.compile(r"shopee\.vn/([a-zA-Z0-9_.-]{3,40})/(\d{8,15})(?:[/?#]|$)")
+
 ACCESSORY_BAIT_KEYWORDS_NORM = {
-    "day cap",
-    "cap sac",
     "phu kien",
     "thay the",
+    "linh kien",
     "mieng dan",
     "tui dung",
     "vo boc",
     "op bao ve",
     "hop dung",
     "luoi dao roi",
+    "luoi dao thay",
     "pin thay the",
+    "motor thay the",
     "chan de thay the",
+    "con lan thay the",
+    "ban chai con lan",
+    "choi canh",
+    "choi chinh",
+    "tui rac",
+    "tui bui",
+    "bong lau thay",
+    "vai lau thay",
+    "khan lau thay",
+    "nuoc lau san",
     "feet chuot",
     "skin chuot",
 }
+
+ACCESSORY_LEADING_PREFIXES_NORM = (
+    "loi loc ",
+    "mang loc ",
+    "bo loc thay ",
+    "bo loc cho ",
+    "giay loc ",
+    "bong lau ",
+    "vai lau ",
+    "dau ban chai ",
+    "dau hut roi ",
+    "day nguon roi ",
+    "phu kien ",
+    "linh kien ",
+)
+
+
+def _is_accessory_or_replacement_part(title_norm: str, product_name_norm: str = "") -> bool:
+    """
+    Context-aware guard against cheap replacement parts / HEPA filters / mop pads / brush heads:
+      - Blocks replacement phrases unless the target SKU itself is that exact item type
+        (e.g. a charging cable SKU `'cap sac'` won't block `'cap sac'`, and a trash bag SKU won't block `'tui rac'`).
+      - Blocks titles starting with `'lõi lọc ...'` / `'màng lọc ...'` / `'bông lau ...'` when the target SKU is the machine.
+    """
+    t = (title_norm or "").strip()
+    p = (product_name_norm or "").strip()
+    if not t:
+        return True
+    for kw in ACCESSORY_BAIT_KEYWORDS_NORM:
+        if kw in t and kw not in p:
+            return True
+    if ("day cap" in t or "cap sac" in t) and not any(k in p for k in ("cap", "cable", "day")):
+        if t.startswith(("cap ", "day cap ", "bo cap ")):
+            return True
+    for pref in ACCESSORY_LEADING_PREFIXES_NORM:
+        if t.startswith(pref) and not p.startswith(pref):
+            return True
+    return False
+
+
+def _ascii_fold_keep_case(s: str) -> str:
+    """
+    Strip Vietnamese diacritics while preserving original uppercase/lowercase, digits, `&`, `+`, and spaces.
+    Keeps `s.shopee.vn/an_redir` search fallback URLs ~45% shorter and 100% free of double-encoded
+    `%25E1%25BB` sequences on Facebook Reels while matching identically on Shopee VN Search!
+    """
+    replaced = (s or "").replace("đ", "d").replace("Đ", "D")
+    nfkd = unicodedata.normalize("NFKD", replaced)
+    return "".join(c for c in nfkd if not unicodedata.combining(c))
 
 
 def load_mall_shop_whitelist(path: Path = DEFAULT_MALL_WHITELIST_PATH) -> Dict[str, Any]:
@@ -215,14 +280,37 @@ def build_shopee_search_urls(
     """
     Build `(clean_keyword, shopee_mall_search_url, shopee_all_search_url)` sorted by Top Sales (`&sortBy=sales`)
     with automatic anti-accessory `minPrice` floor when `estimated_price_vnd >= 150_000`.
+    Uses clean ASCII-folded keyword inside URL query so `s.shopee.vn/an_redir` links stay compact & readable on Facebook Reels.
     """
     kw = clean_shopee_search_keyword(brand, model_code, product_name_vi)
-    encoded_kw = urllib.parse.quote_plus(kw)
+    url_kw = _ascii_fold_keep_case(kw)
+    encoded_kw = urllib.parse.quote_plus(url_kw)
     min_price = compute_shopee_min_price_vnd(estimated_price_vnd)
     price_qs = f"&minPrice={min_price}" if min_price else ""
     mall_url = f"https://shopee.vn/mall/search?keyword={encoded_kw}&sortBy=sales{price_qs}"
     all_url = f"https://shopee.vn/search?keyword={encoded_kw}&sortBy=sales{price_qs}"
     return kw, mall_url, all_url
+
+
+def build_shopee_official_store_an_redir_link(
+    shop_username: str,
+    affiliate_id: str = DEFAULT_SHOPEE_AFFILIATE_ID,
+    sub_id: str = "",
+    item_id: str = "",
+) -> Tuple[str, str]:
+    """
+    Build an official `https://s.shopee.vn/an_redir` link pointing directly to a verified
+    Shopee Mall item (`https://shopee.vn/<shop_username>/<item_id>`) discovered on open-web search.
+    """
+    clean_user = (shop_username or "").strip().strip("/")
+    origin_url = f"https://shopee.vn/{clean_user}/{item_id}" if item_id else f"https://shopee.vn/{clean_user}"
+    clean_sub = re.sub(r"[^a-zA-Z0-9_-]", "", sub_id or "")[:32] or "officialstore"
+    encoded_origin = urllib.parse.quote(origin_url, safe="")
+    an_redir_url = (
+        f"https://s.shopee.vn/an_redir?origin_link={encoded_origin}"
+        f"&affiliate_id={affiliate_id}&sub_id={clean_sub}"
+    )
+    return origin_url, an_redir_url
 
 
 def build_shopee_mall_search_an_redir_link(
@@ -299,17 +387,26 @@ def score_and_select_best_offer(
     if model_alnum in ("series", "general"):
         model_alnum = ""
     model_core = re.sub(r"series$", "", model_alnum).strip()
+    model_tokens = [
+        t
+        for t in re.split(r"[^a-z0-9]+", model_norm)
+        if len(t) >= 2 and t not in ("series", "general")
+    ]
+    prod_norm = _strip_accents(product_name_vi or "")
 
     name_tokens = [
         t
-        for t in re.split(r"\W+", _strip_accents(product_name_vi or ""))
+        for t in re.split(r"\W+", prod_norm)
         if len(t) >= 3 and t not in {"chinh", "hang", "cao", "cap", "nhat", "ban", "series", "usb"}
     ]
+
+    variant_modifiers = ("pro", "max", "ultra", "plus", "lite", "se")
+    model_mods = {vm for vm in variant_modifiers if re.search(rf"\b{vm}\b", model_norm)}
 
     min_valid_price = int(estimated_price_vnd * 0.45) if estimated_price_vnd > 0 else 20_000
     max_valid_price = int(estimated_price_vnd * 2.60) if estimated_price_vnd > 0 else 50_000_000
 
-    scored: List[Tuple[Tuple[int, int, int, int, float, int], Dict[str, Any]]] = []
+    scored: List[Tuple[Tuple[int, int, int, int, int, float, int], Dict[str, Any]]] = []
     for raw in offers:
         shop_id = str(raw.get("shop_id") or "").strip()
         if allowed_official_shop_ids is not None and shop_id not in allowed_official_shop_ids:
@@ -321,8 +418,8 @@ def score_and_select_best_offer(
         title_norm = _strip_accents(title)
         title_alnum = re.sub(r"[^a-z0-9]", "", title_norm)
 
-        # Reject replacement parts / accessories
-        if any(acc_kw in title_norm for acc_kw in ACCESSORY_BAIT_KEYWORDS_NORM):
+        # Context-aware guard against replacement parts / filters / accessories
+        if _is_accessory_or_replacement_part(title_norm, prod_norm):
             continue
 
         price_vnd = int(raw.get("price_vnd") or 0)
@@ -330,9 +427,14 @@ def score_and_select_best_offer(
             continue
 
         has_brand = bool(brand_tokens and all(bt in title_norm for bt in brand_tokens))
+        has_all_model_tokens = bool(
+            model_tokens
+            and all((mt in title_norm or mt in title_alnum) for mt in model_tokens)
+        )
         has_model = bool(
             (model_alnum and len(model_alnum) >= 2 and (model_norm in title_norm or model_alnum in title_alnum))
             or (model_core and len(model_core) >= 2 and re.search(rf"\b{re.escape(model_core)}[-_ ]?\d*", title_norm))
+            or has_all_model_tokens
         )
 
         if not has_brand:
@@ -341,6 +443,12 @@ def score_and_select_best_offer(
         shared_func = sum(1 for nt in name_tokens if nt in title_norm)
         if not has_model and shared_func < 2:
             continue
+
+        # Demote listings that tack on an unrequested tier suffix (e.g. 'Core Mini Pro' when target is 'Core Mini')
+        extra_variant_mod = any(
+            vm not in model_mods and bool(re.search(rf"\b{vm}\b", title_norm))
+            for vm in variant_modifiers
+        )
 
         is_ambig = _detect_ambiguous_listing(title)
         is_official = bool(
@@ -353,6 +461,7 @@ def score_and_select_best_offer(
 
         rank_key = (
             1 if (has_brand and has_model) else 0,
+            1 if not extra_variant_mod else 0,
             1 if not is_ambig else 0,
             1 if is_official else 0,
             shared_func,
@@ -388,6 +497,25 @@ class ShopeeAutoAffiliateResolver:
         self.whitelist_path = whitelist_path
         self.whitelist_data = load_mall_shop_whitelist(whitelist_path)
 
+    def _load_runtime_learned_shops(self) -> Dict[str, List[str]]:
+        runtime_path = DATA_DIR / "runtime_learned_mall_shops.json"
+        if not runtime_path.exists():
+            return {}
+        data = safe_load_json(runtime_path, lambda: {})
+        return data if isinstance(data, dict) else {}
+
+    def _save_runtime_learned_shop(self, brand: str, shop_id: str) -> None:
+        if not brand or not shop_id:
+            return
+        runtime_path = DATA_DIR / "runtime_learned_mall_shops.json"
+        data = self._load_runtime_learned_shops()
+        key = _strip_accents(brand).strip()
+        cur = [str(x) for x in (data.get(key) or []) if str(x).strip()]
+        if shop_id not in cur:
+            cur.append(shop_id)
+            data[key] = cur
+            atomic_write_json(runtime_path, data)
+
     def discover_shopee_offer_for_sku(
         self,
         sku_key: str,
@@ -397,35 +525,53 @@ class ShopeeAutoAffiliateResolver:
         estimated_price_vnd: int,
     ) -> Optional[Dict[str, Any]]:
         """
-        Resolve a 100% verified Shopee Affiliate link for `sku_key`:
-          1. Check curated `verified_sku_items` in `data/shopee_mall_shop_whitelist.json` for `sku_key`.
-          2. Otherwise search `site:shopee.vn` via DuckDuckGo and accept a single-item URL ONLY IF
-             its `shop_id` belongs to `official_shop_ids` in `data/shopee_mall_shop_whitelist.json`.
-          3. Always build and verify the Official Shopee Mall Search Affiliate Link (`mall_search_affiliate_link`).
-             If no whitelisted Official Store single-item URL was found, use the verified Shopee Mall Search
-             Affiliate Link as the primary `short_link` (`TIER_2_SHOPEE_MALL_SEARCH`).
+        Resolve a 100% verified Shopee Affiliate link for `sku_key` (v3.0 Auto Multi-Engine):
+          1. Check curated `verified_sku_items` in `data/shopee_mall_shop_whitelist.json`.
+          2. Multi-Engine Open-Web Search (`DuckDuckGo` + `Bing` + `Yahoo VN`, 0 HTTP requests to `shopee.vn`):
+             - Strictly learns Official Brand Mall `shop_id`s (ignoring multi-brand supermarkets).
+             - Accepts a single-item URL ONLY IF its `shop_id` belongs to `official_shop_ids` (or its username
+               in an actual indexed item URL matches `official_shop_usernames`) AND passes anti-accessory / model / price guards.
+          3. Fallback (`TIER_2_SHOPEE_MALL_SEARCH`): Never-404 Shopee Mall/Top-Sales Search Affiliate Link
+             (`&sortBy=sales&minPrice=<35% price>`) with compact ASCII query.
         """
         brand_wl = get_brand_whitelist_entry(brand, self.whitelist_data)
         official_shop_ids: set[str] = set(brand_wl.get("official_shop_ids") or []) if brand_wl else set()
-        # Only restrict to `/mall/search` when the brand is explicitly verified as Shopee Mall in whitelist!
-        # Otherwise use `/search?keyword=...` so users always land on real SKU listings (never empty Mall search).
+        learned_map = self._load_runtime_learned_shops()
+        official_shop_ids.update(learned_map.get(_strip_accents(brand).strip(), []))
+        official_usernames: List[str] = [
+            str(u).strip().lower()
+            for u in ((brand_wl.get("official_shop_usernames") or []) if brand_wl else [])
+            if str(u).strip()
+        ]
+        official_usernames_set = set(official_usernames)
+
         prefer_mall = bool(brand_wl.get("prefer_mall_search", False)) if brand_wl else False
         verified_sku_map = (brand_wl.get("verified_sku_items") or {}) if brand_wl else {}
 
-        # Always build the never-out-of-stock Top-Sales Shopee Search Affiliate Link
-        mall_origin_url, mall_an_redir_url = build_shopee_mall_search_an_redir_link(
-            brand=brand,
-            model_code=model_code,
-            product_name_vi=product_name_vi,
-            affiliate_id=self.affiliate_id,
-            sub_id=f"{sku_key}_mall",
-            prefer_mall=prefer_mall,
-            estimated_price_vnd=estimated_price_vnd,
-        )
-        mall_verified = verify_an_redir_attribution(mall_an_redir_url, affiliate_id=self.affiliate_id)
+        def _build_search_fallback(use_mall: bool) -> Tuple[str, str, bool]:
+            o_url, r_url = build_shopee_mall_search_an_redir_link(
+                brand=brand,
+                model_code=model_code,
+                product_name_vi=product_name_vi,
+                affiliate_id=self.affiliate_id,
+                sub_id=f"{sku_key}_mall",
+                prefer_mall=use_mall,
+                estimated_price_vnd=estimated_price_vnd,
+            )
+            return o_url, r_url, verify_an_redir_attribution(r_url, affiliate_id=self.affiliate_id)
 
-        # Step 1: Curated Official Mall SKU item in whitelist
+        mall_origin_url, mall_an_redir_url, mall_verified = _build_search_fallback(prefer_mall)
+
+        # Step 1: Curated Official Mall SKU item in whitelist (exact key OR alphanumeric-normalized key match)
         curated = verified_sku_map.get(sku_key)
+        if not curated and verified_sku_map:
+            sku_alnum = re.sub(r"[^a-z0-9]", "", _strip_accents(sku_key))
+            bm_alnum = re.sub(r"[^a-z0-9]", "", _strip_accents(f"{brand}{model_code}"))
+            for vk, vv in verified_sku_map.items():
+                vk_alnum = re.sub(r"[^a-z0-9]", "", _strip_accents(vk))
+                if vk_alnum and vk_alnum in (sku_alnum, bm_alnum):
+                    curated = vv
+                    break
         if isinstance(curated, dict) and curated.get("shop_id") and curated.get("item_id"):
             shop_id = str(curated["shop_id"])
             item_id = str(curated["item_id"])
@@ -448,37 +594,92 @@ class ShopeeAutoAffiliateResolver:
                     "affiliate_id": self.affiliate_id,
                 }
 
-        # Step 2: Open-web search restricted strictly to `official_shop_ids`
-        if official_shop_ids:
-            clean_model = re.sub(r"[_]+", " ", (model_code or "")).replace("-Series", "").replace("Series", "").strip()
-            short_func = " ".join((product_name_vi or "").split()[:4])
-            queries = [
-                f"site:shopee.vn {brand} {clean_model}".strip(),
-                f"site:shopee.vn {short_func} {brand} {clean_model}".strip(),
-            ]
-            web_results = search_duckduckgo_web(queries, max_results_per_query=8)
+        # Step 2: Multi-Engine Open-Web Search (auto-learns verified Brand Mall `shop=` IDs + resolves exact Mall item)
+        clean_kw = clean_shopee_search_keyword(brand, model_code, product_name_vi)
+        short_func = " ".join((product_name_vi or "").split()[:4])
+        queries: List[str] = [
+            f"site:shopee.vn {clean_kw}".strip(),
+            f"site:shopee.vn {short_func} {clean_kw}".strip(),
+        ]
+        if not official_shop_ids and brand:
+            queries.append(f'site:shopee.vn "{brand}" "Official" "từ shop"')
+
+        web_results = search_open_web_multi_engine(
+            queries,
+            max_results_per_query=8,
+            target_domain_filter="shopee.vn",
+        )
+
+        # Strict Fix #5: Only learn `shop=<id>` when page clearly represents the brand's own Official/Flagship Mall store
+        # (never multi-brand supermarkets like Dien May, FPT, Joybuy, Tong Kho).
+        brand_norm = _strip_accents(brand or "").strip()
+        multi_brand_retailers = ("dien may", "fpt", "joybuy", "tong kho", "bach hoa", "sieu thi")
+        flipped_to_mall = False
+        for wr in web_results:
+            raw_u = urllib.parse.unquote(str(wr.get("url") or ""))
+            t_norm = _strip_accents(str(wr.get("title") or "") + " " + str(wr.get("snippet") or ""))
+            m_mall = SHOPEE_MALL_SHOP_ID_QUERY_RE.search(raw_u)
+            if m_mall and brand_norm and brand_norm in t_norm:
+                if any(mb in t_norm for mb in multi_brand_retailers):
+                    continue
+                has_official_signal = any(
+                    sig in t_norm
+                    for sig in ("official", "flagship", "chinh hang", f"{brand_norm} mall", f"{brand_norm} vn")
+                )
+                if not has_official_signal:
+                    continue
+                learned_sid = m_mall.group(1)
+                if learned_sid not in official_shop_ids:
+                    official_shop_ids.add(learned_sid)
+                    if not prefer_mall:
+                        prefer_mall = True
+                        flipped_to_mall = True
+                    self._save_runtime_learned_shop(brand, learned_sid)
+
+        # Fix #4: Rebuild `mall_an_redir_url` immediately if `prefer_mall` flipped to True after learning `shop_id`
+        if flipped_to_mall:
+            mall_origin_url, mall_an_redir_url, mall_verified = _build_search_fallback(True)
+
+        if official_shop_ids or official_usernames_set:
             candidate_offers: List[Dict[str, Any]] = []
             seen_items: set[str] = set()
 
             for wr in web_results:
                 url = str(wr.get("url") or "")
-                title = str(wr.get("title") or "").replace("| Shopee Việt Nam", "").strip()
+                clean_u = urllib.parse.unquote(url)
+                title = (
+                    str(wr.get("title") or "")
+                    .replace("| Shopee Việt Nam", "")
+                    .replace("- Shopee Việt Nam", "")
+                    .strip()
+                )
                 snippet = str(wr.get("snippet") or "")
-                ids = extract_shop_and_item_id(url)
+
+                ids = extract_shop_and_item_id(clean_u)
+                matched_username = ""
+                if not ids and official_usernames_set:
+                    m_u = SHOPEE_USERNAME_ITEM_RE.search(clean_u)
+                    if m_u and m_u.group(1).lower() in official_usernames_set:
+                        matched_username = m_u.group(1).lower()
+                        ids = (f"USER:{matched_username}", m_u.group(2))
+
                 if not ids:
                     continue
                 shop_id, item_id = ids
-                if item_id in seen_items or shop_id not in official_shop_ids:
+                if item_id in seen_items:
+                    continue
+                if not matched_username and shop_id not in official_shop_ids:
                     continue
                 seen_items.add(item_id)
 
-                unquoted_path = urllib.parse.unquote(urllib.parse.urlparse(url).path).lstrip("/")
+                unquoted_path = urllib.parse.unquote(urllib.parse.urlparse(clean_u).path).lstrip("/")
                 slug_title = re.sub(r"-i\.\d+\.\d+$", "", unquoted_path).replace("-", " ")
                 full_title = title if len(title) >= len(slug_title) else slug_title
 
                 candidate_offers.append(
                     {
                         "shop_id": shop_id,
+                        "shop_username": matched_username,
                         "item_id": item_id,
                         "product_name": full_title,
                         "snippet": snippet,
@@ -489,23 +690,36 @@ class ShopeeAutoAffiliateResolver:
                     }
                 )
 
+            allowed_ids = official_shop_ids | {f"USER:{u}" for u in official_usernames_set}
             best = score_and_select_best_offer(
                 offers=candidate_offers,
                 brand=brand,
                 model_code=model_code,
                 product_name_vi=product_name_vi,
                 estimated_price_vnd=estimated_price_vnd,
-                allowed_official_shop_ids=official_shop_ids,
+                allowed_official_shop_ids=allowed_ids,
             )
             if best:
                 shop_id = str(best["shop_id"])
                 item_id = str(best["item_id"])
-                canonical_url, an_redir_url = build_shopee_an_redir_link(
-                    shop_id=shop_id,
-                    item_id=item_id,
-                    affiliate_id=self.affiliate_id,
-                    sub_id=sku_key,
-                )
+                if shop_id.startswith("USER:"):
+                    uname = shop_id.split(":", 1)[1]
+                    canonical_url, an_redir_url = build_shopee_official_store_an_redir_link(
+                        shop_username=uname,
+                        affiliate_id=self.affiliate_id,
+                        sub_id=sku_key,
+                        item_id=item_id,
+                    )
+                    shop_label = f"{brand} Official Mall ({uname})"
+                else:
+                    canonical_url, an_redir_url = build_shopee_an_redir_link(
+                        shop_id=shop_id,
+                        item_id=item_id,
+                        affiliate_id=self.affiliate_id,
+                        sub_id=sku_key,
+                    )
+                    shop_label = f"{brand} Official Mall ({shop_id})"
+
                 if verify_an_redir_attribution(an_redir_url, affiliate_id=self.affiliate_id):
                     return {
                         "shop_id": shop_id,
@@ -513,22 +727,28 @@ class ShopeeAutoAffiliateResolver:
                         "product_name": best["product_name"],
                         "product_link": canonical_url,
                         "short_link": an_redir_url,
+                        # Fix #2: Always use never-404 `mall_an_redir_url` as backup (never unverified username root URLs!)
                         "mall_search_affiliate_link": mall_an_redir_url if mall_verified else "",
-                        "shop_name": f"{brand} Official Mall ({shop_id})",
+                        "shop_name": shop_label,
                         "verification_tier": "TIER_1_OFFICIAL_MALL_ITEM",
                         "affiliate_id": self.affiliate_id,
                     }
 
-        # Step 3: Fallback to 100% Safe Official Shopee Mall Search Affiliate Link (`TIER_2_SHOPEE_MALL_SEARCH`)
+        # Step 3: Fallback to 100% Safe, Never-404 Shopee Mall / Top-Sales Search Affiliate Link (`TIER_2_SHOPEE_MALL_SEARCH`)
         if mall_verified:
+            shop_badge_label = (
+                f"Shopee Mall Chính Hãng ({brand})"
+                if prefer_mall
+                else f"Gian hàng Chính Hãng Uy Tín ({brand})"
+            )
             return {
-                "shop_id": "SHOPEE_MALL",
+                "shop_id": "SHOPEE_MALL" if prefer_mall else "SHOPEE_TOP_SALES",
                 "item_id": "MALL_SEARCH",
-                "product_name": f"Gian hàng Chính hãng Shopee Mall: {brand} {model_code}".strip(),
+                "product_name": f"Gian hàng Chính hãng: {brand} {model_code}".strip(),
                 "product_link": mall_origin_url,
                 "short_link": mall_an_redir_url,
                 "mall_search_affiliate_link": mall_an_redir_url,
-                "shop_name": f"Shopee Mall Chính Hãng ({brand})",
+                "shop_name": shop_badge_label,
                 "verification_tier": "TIER_2_SHOPEE_MALL_SEARCH",
                 "affiliate_id": self.affiliate_id,
             }

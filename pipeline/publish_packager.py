@@ -515,6 +515,8 @@ class PublishPackager:
             affiliate_status=status,
             short_link=final_short,
             mall_search_affiliate_link=final_mall,
+            direct_shopee_link=short_link,
+            direct_mall_backup_link=mall_search_aff_link,
             product_link=product_link,
             shop_name=shop_name,
             verification_tier=verification_tier,
@@ -828,11 +830,17 @@ class PublishPackager:
 
         hashtag_line = " ".join(hashtags)
 
-        # Build Pros, Specs, Caveats & Pinned Affiliate Lines
+        # Build Pros, Specs, Caveats & Platform-Specific Affiliate Lines (v3.0):
+        #   - YouTube Shorts (`yt_pinned_lines`): compact Cloudflare Edge short URLs (`giadung...workers.dev/<slug>`) for Bio Hub & easy reading.
+        #   - Facebook Reels (`fb_caption_lines` & `fb_comment_lines`): DIRECT `https://s.shopee.vn/...` URLs (NEVER wrapped in `.workers.dev`)
+        #     so iOS/Android Universal Links jump straight into the native Shopee App in 1 tap AND Meta's `Shopee Affiliate Partnership`
+        #     engine recognizes the official `s.shopee.vn` domain!
         pros_bullets: List[str] = []
         spec_bullets: List[str] = []
         caveat_bullets: List[str] = []
-        pinned_lines: List[str] = []
+        yt_pinned_lines: List[str] = []
+        fb_caption_lines: List[str] = []
+        fb_comment_lines: List[str] = []
 
         for s_item in resolved_skus:
             price_str = format_vnd_short(s_item.estimated_price_vnd)
@@ -845,26 +853,46 @@ class PublishPackager:
             if s_item.honest_caveat_vi:
                 caveat_bullets.append(f"⚠️ Lưu ý {label}: {s_item.honest_caveat_vi}")
 
-            link_display = (
+            yt_link_display = (
                 s_item.short_link
                 if s_item.short_link
                 else f"[DÁN_LINK_S.SHOPEE.VN_CHO_{s_item.sku_key.upper()}]"
             )
+            fb_direct_primary = (
+                s_item.direct_shopee_link
+                if s_item.direct_shopee_link
+                else yt_link_display
+            )
+            fb_direct_backup = s_item.direct_mall_backup_link or ""
+
             shop_badge = f" [{s_item.shop_name}]" if s_item.shop_name else ""
-            pinned_lines.append(
-                f"👉 {s_item.product_name_vi}{shop_badge} (~{price_str}): {link_display}"
+            yt_pinned_lines.append(
+                f"👉 {s_item.product_name_vi}{shop_badge} (~{price_str}): {yt_link_display}"
             )
             if (
                 s_item.mall_search_affiliate_link
                 and s_item.mall_search_affiliate_link != s_item.short_link
             ):
-                pinned_lines.append(
+                yt_pinned_lines.append(
                     f"   • Link dự phòng toàn bộ gian hàng Shopee Mall ({s_item.brand}): {s_item.mall_search_affiliate_link}"
                 )
 
-        # 1. Pinned Comment (Facebook Reels keeps exact status quo; YouTube Shorts adds dynamic Bio Hub click guide WITHOUT '<' or '>')
+            # Facebook Reels Caption: 1 clean standalone `https://s.shopee.vn/...` URL per SKU so Meta's parser never gets confused
+            fb_caption_lines.append(
+                f"👉 {s_item.product_name_vi}{shop_badge} (~{price_str}):\n{fb_direct_primary}"
+            )
+            # Facebook Reels First Comment: standalone `https://s.shopee.vn/...` URL + optional distinct Mall search backup
+            fb_comment_lines.append(
+                f"👉 Mua chính hãng {s_item.product_name_vi}{shop_badge} (~{price_str}) mở thẳng App Shopee:\n{fb_direct_primary}"
+            )
+            if fb_direct_backup and fb_direct_backup != fb_direct_primary:
+                fb_comment_lines.append(
+                    f"📌 Gian hàng chính hãng ({s_item.brand}) dự phòng:\n{fb_direct_backup}"
+                )
+
+        # 1. Pinned Comment: Facebook Reels uses direct `s.shopee.vn` deep-links; YouTube Shorts uses dynamic Bio Hub guide + short links
         varied_intro = HumanBehaviorGuard.pick_varied_pinned_comment_intro(entry.script_id)
-        pinned_comment = f"{varied_intro}\n" + "\n".join(pinned_lines)
+        pinned_comment = f"{varied_intro}\n" + "\n".join(fb_comment_lines)
         cf_bio_mgr = CloudflareShortLinkManager()
         cf_reg_info = cf_bio_mgr._load_registry()
         bio_base = (
@@ -884,7 +912,7 @@ class PublishPackager:
             f"→ ấn link Bio đầu trang Kênh {bio_host_display} (hoặc copy nhanh link bên dưới) để mở thẳng Shopee Mall nhé:"
         )
         yt_pinned_comment = sanitize_youtube_metadata_text(
-            f"{varied_intro}\n{yt_bio_guide}\n" + "\n".join(pinned_lines),
+            f"{varied_intro}\n{yt_bio_guide}\n" + "\n".join(yt_pinned_lines),
             max_chars=2000,
         )
 
@@ -893,15 +921,15 @@ class PublishPackager:
             "(thông số đối chiếu trực tiếp từ nguồn chính hãng)."
         )
 
-        # 2. Facebook Reels Checklist Caption (High-retention feed format + optional Trend lead context + AI disclosure)
+        # 2. Facebook Reels Checklist Caption (Direct `https://s.shopee.vn/...` link for 1-tap Shopee App Universal Deep-Link!)
         reels_caption = (
             f"{fb_title}\n"
             + (f"{trend_lead_sentence}\n" if trend_lead_sentence else "\n")
             + ("✅ Điểm đáng tiền qua kiểm chứng:\n" + "\n".join(pros_bullets[:3]) + "\n\n" if pros_bullets else "")
             + ("🔧 Thông số cốt lõi:\n" + "\n".join(spec_bullets) + "\n\n" if spec_bullets else "")
             + ("\n".join(caveat_bullets) + "\n\n" if caveat_bullets else "")
-            + "🛒 Link gian hàng Shopee Mall Chính Hãng mình để ngay ở Bình luận đầu tiên bên dưới (hoặc bấm trực tiếp tại đây):\n"
-            + "\n".join(pinned_lines)
+            + "🛒 Link sản phẩm Chính Hãng mở thẳng App Shopee (hoặc bấm ở Bình luận đầu tiên bên dưới):\n"
+            + "\n".join(fb_caption_lines)
             + f"\n\n{ai_disclosure_line}\n\n"
             + hashtag_line
         )

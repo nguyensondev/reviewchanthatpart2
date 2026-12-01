@@ -20,11 +20,19 @@ class PublishSKUAffiliateItem(BaseModel):
     affiliate_status: Literal["READY_SHORT_LINK", "NEEDS_SHOPEE_LINK"] = "NEEDS_SHOPEE_LINK"
     short_link: str = Field(
         default="",
-        description="Link rút gọn Shopee Affiliate chính (Official Mall Item hoặc Shopee Mall Search)",
+        description="Link rút gọn Shopee Affiliate chính (Cloudflare short URL cho YouTube/Bio hoặc s.shopee.vn)",
     )
     mall_search_affiliate_link: str = Field(
         default="",
         description="Link Affiliate dẫn thẳng vào trang Shopee Mall của đúng mã Brand+Model (100% không bao giờ hết hàng)",
+    )
+    direct_shopee_link: str = Field(
+        default="",
+        description="Link trực tiếp https://s.shopee.vn/... không bọc qua .workers.dev (dùng riêng cho Facebook Reels để mở thẳng App Shopee & kích hoạt Meta Affiliate Partnership)",
+    )
+    direct_mall_backup_link: str = Field(
+        default="",
+        description="Link trực tiếp https://s.shopee.vn/... dự phòng vào gian hàng chính hãng trên Facebook Reels",
     )
     product_link: str = Field(default="", description="Link gốc sản phẩm trên Shopee")
     shop_name: str = Field(default="", description="Tên gian hàng trên Shopee")

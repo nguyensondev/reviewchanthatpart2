@@ -412,12 +412,18 @@ class M5PublisherEngine:
         )
         tags_total_chars = sum(len(t) for t in clean_yt_tags)
         yt_tags_ok = 6 <= len(clean_yt_tags) <= 15 and tags_total_chars <= 400
+
+        def _has_direct_shopee_domain(txt: str) -> bool:
+            return any(d in txt for d in ("s.shopee.vn", "shope.ee"))
+
+        has_direct_sku_links = any(bool(s.direct_shopee_link) for s in pkg.skus)
+        fb_link_check = _has_direct_shopee_domain if has_direct_sku_links else _has_valid_aff_domain
         fb_caption_ok = (
             "✅" in pkg.facebook_reels_caption_full_vi
             and "⚠️" in pkg.facebook_reels_caption_full_vi
-            and _has_valid_aff_domain(pkg.facebook_reels_caption_full_vi)
+            and fb_link_check(pkg.facebook_reels_caption_full_vi)
         )
-        pinned_ok = _has_valid_aff_domain(pkg.pinned_comment_vi)
+        pinned_ok = fb_link_check(pkg.pinned_comment_vi)
 
         checks = {
             "mp4_exists_and_valid": mp4_ok,

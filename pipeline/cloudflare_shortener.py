@@ -28,12 +28,14 @@ import datetime as dt
 import json
 import os
 import re
+import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
-from pipeline.core_resilience import atomic_write_json, safe_load_json
+from pipeline.core_resilience import MacOSLegacyRuntime, atomic_write_json, safe_load_json
 from pipeline.llm_client import load_env_file
 from pipeline.shared_utils import strip_accents
 
@@ -552,8 +554,9 @@ class CloudflareShortLinkManager:
 
         headers = {"Authorization": f"Bearer {self.api_token}"}
         now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        ca_bundle = MacOSLegacyRuntime.resolve_ca_bundle_path()
 
-        with httpx.Client(timeout=25.0) as client:
+        with httpx.Client(timeout=25.0, verify=ca_bundle or True) as client:
             acc_id, subdomain = self._resolve_account_and_subdomain(client, headers)
 
             # Pull existing remote routes first so a dev machine never wipes links created on prod Mac 2015
@@ -672,6 +675,99 @@ class CloudflareShortLinkManager:
         ok, msg = self.sync_to_cloudflare()
         return ok, msg, updated_count
 
+    def auto_upgrade_existing_routes(self, sync_edge: bool = True) -> Tuple[int, bool]:
+        """
+        Automatically upgrade historical search-fallback routes in `short_links_registry.json`
+        (including routes pulled down from Cloudflare Edge) to exact Official Shopee Mall single-item
+        URLs (`product/<shop_id>/<item_id>`) or compact Official Mall `/mall/search` via v3.0 Multi-Engine Resolver.
+        Includes polite 1.2s pacing between SKUs so bulk runs never trigger search-engine rate limits.
+        """
+        from pipeline.shopee_browser_link_resolver import ShopeeAutoAffiliateResolver
+
+        if sync_edge and self.is_configured():
+            self.sync_to_cloudflare()
+
+        reg = self._load_registry()
+        routes: Dict[str, Any] = reg.setdefault("routes", {})
+        if not routes:
+            return 0, False
+
+        resolver = ShopeeAutoAffiliateResolver()
+        now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        upgraded = 0
+        queried_count = 0
+
+        for slug, info in list(routes.items()):
+            if not isinstance(info, dict) or slug.endswith("-mall"):
+                continue
+            cur_target = str(info.get("target_url") or "")
+            unquoted_target = urllib.parse.unquote(cur_target)
+            # Skip routes that already point to a direct single-item `/product/<shop_id>/<item_id>`
+            # or a direct `s.shopee.vn/<code>` short link (non-an_redir)
+            if "shopee.vn/product/" in unquoted_target:
+                continue
+            if cur_target.startswith(("https://s.shopee.vn/", "https://shope.ee/")) and "an_redir" not in cur_target:
+                continue
+
+            title = str(info.get("title") or "").strip()
+            shop_str = str(info.get("shop_name") or "").strip()
+            sku_key = str(info.get("sku_key") or slug.replace("-", "_")).strip()
+
+            m_brand = re.search(r"\(([^)]+)\)", shop_str)
+            brand = m_brand.group(1).strip() if m_brand else (slug.split("-")[0].capitalize() if "-" in slug else "")
+            model_code = slug.split("-", 1)[1] if "-" in slug else ""
+            m_kw = re.search(r"[?&]keyword=([^&]+)", unquoted_target)
+            if m_kw:
+                kw_decoded = urllib.parse.unquote_plus(m_kw.group(1)).strip()
+                if brand and kw_decoded.lower().startswith(brand.lower()):
+                    model_code = kw_decoded[len(brand) :].strip() or model_code
+
+            m_minp = re.search(r"[?&]minPrice=(\d+)", unquoted_target)
+            est_price = int(int(m_minp.group(1)) / 0.35) if m_minp else 350_000
+
+            if not brand:
+                continue
+
+            if queried_count > 0:
+                time.sleep(1.2)
+            queried_count += 1
+
+            res = resolver.discover_shopee_offer_for_sku(
+                sku_key=sku_key,
+                brand=brand,
+                model_code=model_code,
+                product_name_vi=title or f"{brand} {model_code}".strip(),
+                estimated_price_vnd=est_price,
+            )
+            if not res:
+                continue
+
+            new_target = str(res.get("short_link") or "")
+            if new_target and new_target != cur_target:
+                info["target_url"] = new_target
+                if res.get("shop_name"):
+                    info["shop_name"] = str(res["shop_name"])
+                info["updated_at"] = now_iso
+                upgraded += 1
+                print(
+                    f"[CLOUDFLARE AUTO-UPGRADE] {slug} -> {res.get('verification_tier')} ({info.get('shop_name')})",
+                    flush=True,
+                )
+
+            mall_slug = f"{slug}-mall"
+            new_mall_target = str(res.get("mall_search_affiliate_link") or "")
+            if mall_slug in routes and new_mall_target and isinstance(routes[mall_slug], dict):
+                if routes[mall_slug].get("target_url") != new_mall_target:
+                    routes[mall_slug]["target_url"] = new_mall_target
+                    routes[mall_slug]["updated_at"] = now_iso
+
+        if upgraded > 0:
+            self._save_registry(reg)
+            if sync_edge and self.is_configured():
+                ok, _ = self.sync_to_cloudflare()
+                return upgraded, ok
+        return upgraded, False
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync short links to Cloudflare Workers Edge Router.")
@@ -680,6 +776,11 @@ def main() -> int:
         "--hotswap",
         action="store_true",
         help="Hot-swap all links from data/manual_affiliate_links.json (including old PUBLISHED videos) to Cloudflare Edge.",
+    )
+    parser.add_argument(
+        "--auto-upgrade-routes",
+        action="store_true",
+        help="Automatically upgrade existing search-fallback routes on Cloudflare Edge to verified Official Mall product/Mall links.",
     )
     args = parser.parse_args()
 
@@ -692,6 +793,11 @@ def main() -> int:
             flush=True,
         )
         return 0
+
+    if args.auto_upgrade_routes:
+        cnt, ok = mgr.auto_upgrade_existing_routes(sync_edge=True)
+        print(f"[CLOUDFLARE AUTO-UPGRADE] upgraded={cnt} | synced_to_edge={ok}", flush=True)
+        return 0 if (cnt == 0 or ok) else 1
 
     if args.hotswap:
         ok, msg, count = mgr.hot_swap_manual_links_to_cloudflare()
