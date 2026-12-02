@@ -66,6 +66,14 @@
     "flyco": ["FLYCO", "Flyco Official"],
     "acerpure": ["Acerpure", "Acerpure Official"]
   },
+  "authorized_distributor_channels": {
+    "deerma": ["OrroHome", "Orro Home", "Orro Home Vietnam"],
+    "sothing": ["OrroHome", "Orro Home", "Orro Home Vietnam"],
+    "eraclean": ["OrroHome", "Orro Home", "Orro Home Vietnam"],
+    "simpleway": ["OrroHome", "Orro Home", "Orro Home Vietnam"],
+    "showsee": ["OrroHome", "Orro Home", "Orro Home Vietnam"],
+    "townew": ["OrroHome", "Orro Home", "Orro Home Vietnam"]
+  },
   "blocked_third_party_channel_keywords": [
     "techmall",
     "chube",

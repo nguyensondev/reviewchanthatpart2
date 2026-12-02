@@ -105,8 +105,12 @@ _SSL_CTX = ssl.create_default_context(cafile=_CA_BUNDLE_PATH) if _CA_BUNDLE_PATH
 MAX_CONTINUOUS_SHOT_SEC = 3.6
 
 TIKTOK_TTS_API_URLS: Tuple[str, ...] = (
-    "https://tiktok-tts.weilnet.workers.dev/api/generation",
     "https://ottsy.weilbyte.dev/api/generation",
+    "https://tiktok-tts.weilnet.workers.dev/api/generation",
+)
+TIKTOK_BROWSER_UA: str = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 GEMINI_38_INTERACTIONS_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash-tts",
@@ -2300,7 +2304,10 @@ class M4VideoProducerEngine:
                                 req = urllib.request.Request(
                                     tt_url,
                                     data=payload,
-                                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                                    headers={
+                                        "Content-Type": "application/json",
+                                        "User-Agent": TIKTOK_BROWSER_UA,
+                                    },
                                     method="POST",
                                 )
                                 with urllib.request.urlopen(req, timeout=8, context=_SSL_CTX) as resp:

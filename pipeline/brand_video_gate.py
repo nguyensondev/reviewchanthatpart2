@@ -77,6 +77,25 @@ AMBIGUOUS_SHORT_BRANDS: set[str] = {
     "bear", "mi", "delux", "simplus", "joyoung", "midea", "shark", "tiger", "comet", "eko",
 }
 
+# Closed vocabulary of official manufacturer regional / division / corporate tokens
+OFFICIAL_CHANNEL_SUFFIX_TOKENS: set[str] = {
+    "official", "global", "international", "worldwide", "corp", "corporation",
+    "inc", "group", "co", "ltd", "store", "shop", "flagship", "and",
+    "home", "living", "lifestyle", "life", "care", "clean", "cleaning",
+    "appliances", "appliance", "tech", "technology", "electronics", "smart",
+    "robotics", "kitchen", "health", "personal", "beauty", "air", "gia", "dung",
+    "vietnam", "viet", "nam", "vn", "uk", "us", "usa", "america",
+    "europe", "eu", "de", "germany", "fr", "france", "italia", "italy",
+    "espana", "spain", "polska", "nl", "jp", "japan", "kr", "korea",
+    "sg", "singapore", "my", "malaysia", "th", "thailand", "id", "indonesia",
+    "ph", "philippines", "australia", "au", "india", "in", "canada", "ca",
+    "asia", "sea", "mena", "latam", "brasil", "brazil",
+}
+AMBIGUOUS_BRAND_MANDATORY_TOKENS: set[str] = {
+    "official", "appliances", "appliance", "home", "clean", "cleaning",
+    "vietnam", "vn", "global", "corporation", "store", "gia", "dung", "electronics",
+}
+
 
 def _norm_text(s: str) -> str:
     s = (s or "").replace("đ", "d").replace("Đ", "D")
@@ -164,10 +183,11 @@ class OfficialBrandVideoGate:
         clip: YouTubeEvidenceClip,
         brand: str,
         model_code: Optional[str] = None,
+        extra_description: str = "",
     ) -> bool:
         """
-        Return True ONLY if `clip` comes from the brand's official channel (not a 3rd-party shop
-        or user reviewer) and its title matches the brand/product without referencing a competing brand.
+        Return True ONLY if `clip` comes from the brand's official channel (or explicitly
+        whitelisted authorized distributor) and its title/description matches the exact SKU model.
         """
         brand_norm = _norm_text(brand)
         if not brand_norm or brand_norm in ("oem", "generic"):
@@ -186,6 +206,9 @@ class OfficialBrandVideoGate:
 
         channel_norm = _norm_text(clip.channel)
         title_norm = _norm_text(clip.title)
+        desc_norm = _norm_text(extra_description or "")
+        is_short_clip = "/shorts/" in (clip.url or "")
+        searchable_norm = f"{title_norm} {desc_norm}".strip() if is_short_clip else title_norm
         if not channel_norm or not title_norm:
             return False
 
@@ -206,73 +229,82 @@ class OfficialBrandVideoGate:
         if any(m in title_norm for m in review_markers):
             return False
 
-        # 4. Verify channel matches official brand channel whitelist (NEVER blindly trust unlisted brands or bare ambiguous names!)
+        # 4. Verify channel matches official brand channel OR authorized distributor whitelist
         official_map: Dict[str, List[str]] = self.data.get("official_brand_channels") or {}
+        auth_dist_map: Dict[str, List[str]] = self.data.get("authorized_distributor_channels") or {}
         allowed_channels = official_map.get(brand_norm, []) or official_map.get(brand.lower().strip(), [])
+        dist_channels = auth_dist_map.get(brand_norm, []) or auth_dist_map.get(brand.lower().strip(), [])
         allowed_norms = {_norm_text(ch) for ch in allowed_channels if ch}
-        if allowed_channels:
-            for reg_sfx in (
-                "official", "global", "vietnam", "vn", "uk", "us", "usa", "de", "fr",
-                "jp", "kr", "sg", "my", "th", "id", "ph", "polska", "italia", "espana",
-                "australia", "home living", "appliances", "tech",
-            ):
-                allowed_norms.add(f"{brand_norm} {reg_sfx}")
-            if brand_norm not in AMBIGUOUS_SHORT_BRANDS:
-                allowed_norms.add(brand_norm)
-        else:
-            # Unlisted brand: only trust explicitly suffixed official/global manufacturer channels
-            allowed_norms.add(f"{brand_norm} official")
-            allowed_norms.add(f"{brand_norm} global")
-            allowed_norms.add(f"{brand_norm} vietnam")
+        dist_norms = {_norm_text(ch) for ch in dist_channels if ch}
+        if allowed_channels and brand_norm not in AMBIGUOUS_SHORT_BRANDS:
+            allowed_norms.add(brand_norm)
 
-        if channel_norm not in allowed_norms:
+        is_verified_channel = channel_norm in allowed_norms or channel_norm in dist_norms
+        if not is_verified_channel:
+            # Multi-suffix official channel grammar (e.g. 'Philips Home Living VN', 'Dreame Tech Vietnam', 'Xiaomi Official Store')
+            base_prefixes = {brand_norm} | {n for n in allowed_norms if n}
+            for pref in base_prefixes:
+                if channel_norm.startswith(f"{pref} "):
+                    rem_tokens = channel_norm[len(pref):].strip().split()
+                    if rem_tokens and all(tok in OFFICIAL_CHANNEL_SUFFIX_TOKENS for tok in rem_tokens):
+                        if brand_norm in AMBIGUOUS_SHORT_BRANDS:
+                            if any(tok in AMBIGUOUS_BRAND_MANDATORY_TOKENS for tok in rem_tokens):
+                                is_verified_channel = True
+                                break
+                        elif allowed_channels or any(tok in ("official", "global", "vietnam", "vn") for tok in rem_tokens):
+                            is_verified_channel = True
+                            break
+
+        if not is_verified_channel:
             return False
 
         # 5. For ambiguous short brand channels (like "Bear", "Mi", "Shark", "Tiger", "Comet"), require explicit official channel suffix
         if brand_norm in AMBIGUOUS_SHORT_BRANDS and channel_norm in ("bear", "mi", "delux", "shark", "tiger", "comet", "eko"):
             return False
 
-        # 6. Mandatory Product Anchor Keyword Gate: video title MUST contain at least 1 real appliance/tech keyword
-        if not any(_has_whole_word(title_norm, anchor) for anchor in PRODUCT_ANCHOR_KEYWORDS):
-            return False
-
-        # 7. Whole-Word Model / Brand Verification (STRICT against wrong-appliance clips from the same brand!)
-        has_brand_in_title = _has_whole_word(title_norm, brand_norm)
+        # 6. Whole-Word Model / Brand Verification (STRICT against wrong-appliance clips from the same brand!)
+        has_brand_in_title = _has_whole_word(searchable_norm, brand_norm)
         model_norm = _norm_text(model_code or "")
         model_tokens = [
             t for t in model_norm.split()
             if (len(t) >= 3 or (len(t) == 2 and any(ch.isdigit() for ch in t)))
             and t not in ("series", "pro", "plus", "mini", "max", "lite", "gen", "new")
         ]
-        # Separate specific alphanumeric model IDs (e.g. 'sd68', 'cm800', 'z30', 'ktb3466') from generic words ('dryer', 'vacuum')
         alnum_id_tokens = [t for t in model_tokens if any(ch.isdigit() for ch in t) and any(ch.isalpha() for ch in t)]
         word_model_tokens = [t for t in model_tokens if t not in alnum_id_tokens]
+        matched_exact_alnum_id = False
 
         if alnum_id_tokens:
-            # Must match the exact alphanumeric model code (either spaced or concatenated) so 'Dish Dryer' never passes as 'Shoe Dryer SD68'!
-            title_compact = title_norm.replace(" ", "")
+            text_compact = searchable_norm.replace(" ", "")
             has_exact_id = any(
-                _has_whole_word(title_norm, tok) or (len(tok) >= 4 and tok in title_compact)
+                _has_whole_word(searchable_norm, tok)
+                or (len(tok) >= 4 and tok in text_compact)
+                or f"{brand_norm}{tok}" in text_compact
                 for tok in alnum_id_tokens
             )
-            # Also allow exact 4-digit 'Series N000' official guides (e.g. 'STH5030' -> 'Series 5000')
             if not has_exact_id:
                 for tok in alnum_id_tokens:
                     m_digits = re.search(r"([1-9])\d{3}$", tok)
                     if m_digits:
                         ser = f"{m_digits.group(1)}000"
-                        if f"series {ser}" in title_norm or f"{ser} series" in title_norm:
+                        if f"series {ser}" in searchable_norm or f"{ser} series" in searchable_norm:
                             has_exact_id = True
                             break
             if not has_exact_id:
                 return False
+            matched_exact_alnum_id = True
         elif word_model_tokens:
-            # For word-only model names (e.g. 'Handheld Garment Steamer'), require >= 2 matching model words (or all if len==1)
-            matched_cnt = sum(1 for tok in word_model_tokens if _has_whole_word(title_norm, tok))
+            matched_cnt = sum(1 for tok in word_model_tokens if _has_whole_word(searchable_norm, tok))
             if matched_cnt < min(2, len(word_model_tokens)):
                 return False
         elif not has_brand_in_title and brand_norm not in channel_norm:
             return False
+
+        # 7. Mandatory Product Anchor Keyword Gate (for official `/shorts/` that already matched an exact
+        # alphanumeric SKU model code like 'Z30' or 'STH5030', short 3-word titles need not repeat 'vacuum')
+        if not (is_short_clip and matched_exact_alnum_id):
+            if not any(_has_whole_word(searchable_norm, anchor) for anchor in PRODUCT_ANCHOR_KEYWORDS):
+                return False
 
         return True
 
@@ -281,75 +313,19 @@ class OfficialBrandVideoGate:
         clip: YouTubeEvidenceClip,
         brand: str,
         model_code: Optional[str] = None,
+        extra_description: str = "",
     ) -> bool:
         """
-        Accepts verified NATIVE 9:16 YouTube Shorts (`youtube.com/shorts/<id>`) for `(brand, model_code)`
-        even when the manufacturer's main channel only uploaded 16:9 horizontal ads, PROVIDED:
-          1. Strictly native `/shorts/` URL, not blacklisted, 12s <= duration <= 120s.
-          2. Zero forbidden entertainment/CapCut/TikTok keywords and zero 3rd-party shop/hotline keywords
-             (e.g. Điện Máy, Sacomex, TechMall, CellphoneS, Shopee, review comparison 'vs').
-          3. Video title explicitly contains BOTH whole-word `brand` AND exact `model_code` (or 4-digit Series).
-             (Downstream M4 40-tile Vision + M4.5 Vision QA/QC further enforce 0% watermarks, 0% talking heads, 0% foreign text!)
+        100% Copyright-Safe Native 9:16 Short Gate:
+        Strictly accepts `/shorts/` ONLY from verified Official Brand Channels or Authorized Distributors
+        (blocks all random 3rd-party KOLs, MCNs, news outlets, and personal/affiliate reup channels to
+        prevent Meta Rights Manager & YouTube Copyright Match claims).
         """
         if "/shorts/" not in (clip.url or ""):
             return False
-        brand_norm = _norm_text(brand)
-        if not brand_norm or brand_norm in ("oem", "generic") or brand_norm in AMBIGUOUS_SHORT_BRANDS:
-            return False
-        if self.is_video_blacklisted(clip.video_id):
-            return False
         if not (12 <= int(clip.duration_sec or 0) <= 120):
             return False
-
-        channel_norm = _norm_text(clip.channel)
-        title_norm = _norm_text(clip.title)
-        if not channel_norm or not title_norm:
-            return False
-
-        for bad_kw in FORBIDDEN_NON_PRODUCT_KEYWORDS:
-            if _has_whole_word(title_norm, bad_kw) or _has_whole_word(channel_norm, bad_kw):
-                return False
-
-        extra_shop_or_vs_markers = (
-            "dien may", "sacomex", "cellphones", "fpt", "phong vu", "techmall", "chube",
-            "shopee", "lazada", "tiki", "banggood", "aliexpress", "gia kho", "sieu thi",
-            "vs", "versus", "so sanh", "top 5", "top 10", "nha co do hay",
-        )
-        blocked_kws = list(self.data.get("blocked_third_party_channel_keywords") or []) + list(extra_shop_or_vs_markers)
-        for kw in blocked_kws:
-            kw_norm = _norm_text(kw)
-            if kw_norm and (_has_whole_word(channel_norm, kw_norm) or _has_whole_word(title_norm, kw_norm) or (len(kw_norm) >= 6 and (kw_norm in channel_norm or kw_norm in title_norm))):
-                return False
-
-        if not _has_whole_word(title_norm, brand_norm):
-            return False
-
-        model_norm = _norm_text(model_code or "")
-        model_tokens = [
-            t for t in model_norm.split()
-            if (len(t) >= 3 or (len(t) == 2 and any(ch.isdigit() for ch in t)))
-            and t not in ("series", "pro", "plus", "mini", "max", "lite", "gen", "new")
-        ]
-        if not model_tokens:
-            return False
-        alnum_id_tokens = [t for t in model_tokens if any(ch.isdigit() for ch in t) and any(ch.isalpha() for ch in t)]
-        if alnum_id_tokens:
-            title_compact = title_norm.replace(" ", "")
-            has_id = any(
-                _has_whole_word(title_norm, tok) or (len(tok) >= 4 and tok in title_compact)
-                for tok in alnum_id_tokens
-            )
-            if not has_id:
-                for tok in alnum_id_tokens:
-                    m_d = re.search(r"([1-9])\d{3}$", tok)
-                    if m_d:
-                        ser = f"{m_d.group(1)}000"
-                        if f"series {ser}" in title_norm or f"{ser} series" in title_norm or f"sth{ser}" in title_compact:
-                            has_id = True
-                            break
-            return has_id
-        matched_words = sum(1 for tok in model_tokens if _has_whole_word(title_norm, tok))
-        return matched_words >= min(2, len(model_tokens))
+        return self.is_official_brand_clip(clip, brand, model_code, extra_description=extra_description)
 
     def discover_native_9x16_shorts_for_sku(
         self,
@@ -359,8 +335,8 @@ class OfficialBrandVideoGate:
     ) -> List[YouTubeEvidenceClip]:
         """
         Directly harvests YouTube's `shortsLockupViewModel` (`/shorts/<id>`) shelf via HTTPS + `cacert.pem`
-        (which `yt-dlp --flat-playlist` skips!), probes resolution (`height > width`), and returns verified
-        Native 9:16 vertical Shorts ranked: Official Brand Shorts FIRST -> Clean Hands-On 9:16 Shorts SECOND.
+        (which `yt-dlp --flat-playlist` skips!), probes resolution (`height > width`), and returns ONLY
+        100% copyright-safe Official Brand & Authorized Distributor Native 9:16 vertical Shorts.
         """
         brand_s = (brand or "").strip()
         model_s = (model_code or "").strip()
@@ -369,10 +345,13 @@ class OfficialBrandVideoGate:
 
         ca_path = MacOSLegacyRuntime.resolve_ca_bundle_path()
         ssl_ctx = ssl.create_default_context(cafile=ca_path) if ca_path else ssl.create_default_context()
-        queries = [f"{brand_s} {model_s}".strip()]
+        queries = [
+            f"{brand_s} {model_s} shorts".strip(),
+            f"{brand_s} {model_s}".strip(),
+        ]
         m_ser = re.search(r"([1-9])\d{3}$", _norm_text(model_s))
         if m_ser:
-            queries.append(f"{brand_s} Series {m_ser.group(1)}000")
+            queries.append(f"{brand_s} Series {m_ser.group(1)}000 shorts")
 
         short_ids: List[str] = []
         for q in queries:
@@ -393,9 +372,8 @@ class OfficialBrandVideoGate:
                 continue
 
         official_shorts: List[YouTubeEvidenceClip] = []
-        clean_shorts: List[YouTubeEvidenceClip] = []
-        for sid in short_ids[:10]:
-            if len(official_shorts) + len(clean_shorts) >= max_clips + 1:
+        for sid in short_ids[:14]:
+            if len(official_shorts) >= max_clips:
                 break
             try:
                 proc = subprocess.run(
@@ -412,6 +390,7 @@ class OfficialBrandVideoGate:
                 dur = int(d.get("duration") or 0)
                 if h <= w or dur < 12 or dur > 120:
                     continue
+                desc_txt = str(d.get("description") or "")[:600]
                 clip_cand = YouTubeEvidenceClip(
                     video_id=sid,
                     url=f"https://www.youtube.com/shorts/{sid}",
@@ -422,14 +401,12 @@ class OfficialBrandVideoGate:
                     view_count=int(d.get("view_count") or 0),
                     matched_query=f"shorts:{brand_s} {model_s}".strip(),
                 )
-                if self.is_official_brand_clip(clip_cand, brand_s, model_s):
+                if self.is_official_brand_clip(clip_cand, brand_s, model_s, extra_description=desc_txt):
                     official_shorts.append(clip_cand)
-                elif self.is_clean_native_9x16_short(clip_cand, brand_s, model_s):
-                    clean_shorts.append(clip_cand)
             except Exception:
                 continue
 
-        return (official_shorts + clean_shorts)[:max_clips]
+        return official_shorts[:max_clips]
 
     def filter_and_resolve_official_clips(
         self,

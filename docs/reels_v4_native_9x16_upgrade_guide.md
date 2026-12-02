@@ -31,10 +31,13 @@ Trong `brand_video_gate.py` (và gọi ưu tiên đầu tiên trong cả `m0_dis
    - Bắt buộc `height > width` (ví dụ `1080×1920` hoặc `720×1280`) và `8 <= duration <= 180`.
    - Khớp chính xác `brand` và mã `model_code` (hỗ trợ cả mã chữ+số như `Z30`, `STH5030`, `SD68` và dòng `Series 5000`).
    - Loại bỏ tiêu đề chứa hashtag rác (`#capcut`, `#tiktok`, `#shopee`, `#lazada`, `#affiliate`, `#thanhly`).
-4. **Thứ tự ưu tiên nguồn trong `M4` (An toàn Bản quyền Đa nền tảng):**
-   - **Tầng 1 (Khuyến nghị mặc định an toàn 100% cho YouTube + Facebook + TikTok):** YouTube Shorts `9:16` từ kênh chính hãng & nhà phân phối ủy quyền (`OFFICIAL_BRAND_SHORT`, bao gồm cả hậu tố vùng như `Global`, `UK`, `USA`, `DE`, `Home Living`, `Appliances`, `Tech`).
-   - **Tầng 2 (Tùy chọn — tắt mặc định nếu kênh đăng đa nền tảng để tránh Meta Rights Manager / YouTube Copyright Match):** YouTube Shorts `9:16` cận cảnh sản phẩm sạch không watermark (`CLEAN_9X16_SHORT`), đã qua kiểm định Gemini Vision (`has_watermark = false`, `has_talking_head = false`). Với kênh cần an toàn bản quyền tuyệt đối 100%, bỏ qua Tầng 2 để fallback thẳng sang clip ngang `16:9` chính hãng đặt trọn chiều rộng `1080px` trên nền tối mờ.
-   - **Khóa Pool Dọc:** Ngay khi tổng thời lượng các clip `height > width` hợp lệ đạt `>= 12.0s`, **loại bỏ hoàn toàn các clip ngang `16:9` khỏi pool** để 100% thời lượng video xuất ra là dọc nguyên bản.
+4. **Thứ tự ưu tiên nguồn trong `M4` (An toàn Bản quyền Đa nền tảng 100% + Không bỏ sót kênh vùng của hãng):**
+   - **Tắt hẳn việc lấy Shorts từ kênh cá nhân / KOL / MCN / báo chí / shop lẻ vô danh** để triệt tiêu 100% nguy cơ dính *Meta Rights Manager* trên Facebook Reels và *YouTube Copyright Match Tool*.
+   - **Nâng cấp bộ nhận diện Kênh Chính Hãng Đa Hậu Tố & Nhà Phân Phối Ủy Quyền (`is_official_brand_clip`):**
+     - Nhiều hãng đăng Shorts trên kênh vùng ghép nhiều hậu tố (ví dụ `Philips Home Living VN`, `Dreame Tech Vietnam`, `Xiaomi Official Store`). Thay vì chỉ so khớp chuỗi cố định, kiểm tra tiền tố `<brand>` và toàn bộ các từ còn lại thuộc tập từ khóa hãng khép kín (`OFFICIAL_CHANNEL_SUFFIX_TOKENS`: `official`, `global`, `home`, `living`, `tech`, `appliances`, `vietnam`, `vn`, `uk`, `us`...).
+     - Bổ sung bảng `authorized_distributor_channels` cho các nhà phân phối độc quyền cấp 1 (như `OrroHome` cho `Deerma`/`EraClean`/`Sothing`) và cho phép khớp mã model ở cả `description` / hashtag viết liền `#DreameZ30` của Shorts hãng.
+   - **Fallback an toàn khi hãng chưa có Shorts dọc:** Nếu SKU hoàn toàn chưa có Shorts dọc chính hãng/nhà phân phối đủ `>= 12.0s` (như `Fujihome SD68`), fallback thẳng sang clip ngang `16:9` chính hãng đặt trọn chiều rộng `1080px` trên nền tối mờ (`0%` cutoff, `100%` sạch bản quyền).
+   - **Khóa Pool Dọc:** Ngay khi tổng thời lượng các clip `height > width` chính hãng hợp lệ đạt `>= 12.0s`, **loại bỏ hoàn toàn các clip ngang `16:9` khỏi pool** để 100% thời lượng video xuất ra là dọc nguyên bản.
 
 #### 1.3. Quy tắc Render FFmpeg Chống Cutoff Tuyệt Đối (`_render_segment_layout_b1`)
 - **Trường hợp 1 — Clip nguồn dọc (`summary.height > summary.width`, chiếm >95% trường hợp):**
@@ -107,7 +110,7 @@ payload = {
 - **Ưu điểm kép:**
   1. Chỉ dẫn `style` được tách hoàn toàn sang `annotations`, tuyệt đối không bao giờ bị đọc thành tiếng ở giây `0.0s`.
   2. Toàn bộ kịch bản được tổng hợp trong **1 lần gọi duy nhất** (đọc từ `body["steps"][].type == "model_output"` -> `content[].type == "audio"`, base64 RIFF `audio/wav` `24kHz`), giữ ngữ điệu xuyên suốt tự nhiên giữa các câu và chỉ tốn **1 request quota/video**. Sau đó tách mốc thời gian từng câu bằng khoảng lặng `<short pause>` (`silencedetect` hoặc tỷ lệ âm tiết có trọng số dấu câu) để đồng bộ chuyển cảnh và phụ đề chính xác.
-  3. **Fallback đa tầng:** Nếu hết quota Gemini 3.8 TTS -> thử `gemini-2.5-flash-preview-tts` -> mảng xoay vòng TikTok TTS `("https://ottsy.weilbyte.dev/api/generation", "https://tiktok-tts.weilnet.workers.dev/api/generation")` -> `Edge-TTS`.
+  3. **Fallback đa tầng:** Nếu hết quota Gemini 3.8 TTS -> thử `gemini-2.5-flash-preview-tts` -> mảng xoay vòng TikTok TTS `("https://ottsy.weilbyte.dev/api/generation", "https://tiktok-tts.weilnet.workers.dev/api/generation")` (**lưu ý bắt buộc truyền đầy đủ Chrome `User-Agent` header** vì `ottsy.weilbyte.dev` sẽ timeout nếu dùng `urllib` UA mặc định) -> `Edge-TTS`.
 
 ---
 
