@@ -35,6 +35,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from pipeline.core_resilience import (
     HumanBehaviorGuard,
     MacOSLegacyRuntime,
+    SingleInstanceLock,
+    StorageGarbageCollector,
     TelegramNotifier,
     atomic_write_json,
     safe_load_json,
@@ -490,6 +492,8 @@ class PipelineHealthInspector:
 class TelegramHealthBot:
     """Interactive Telegram Bot listener + Menu registration with strict chat_id allowlist."""
 
+    MENU_SCHEMA_VERSION = "v4_flush_queue_1"
+
     MENU_COMMANDS = [
         {"command": "health", "description": "Kiểm tra sức khỏe tổng quan của tool"},
         {"command": "modules", "description": "Kiểm tra tình trạng từng module M_TREND–M5"},
@@ -497,6 +501,7 @@ class TelegramHealthBot:
         {"command": "status", "description": "Xem quota hôm nay & hàng đợi video"},
         {"command": "trend", "description": "Quét Trend & Cơ hội SKU mới nhất (M_TREND)"},
         {"command": "update", "description": "Kéo code GitHub mới nhất & quét QA/QC M4.5"},
+        {"command": "flush_queue", "description": "Xả hàng chờ chưa đăng (giữ nguyên PUBLISHED)"},
         {"command": "menu", "description": "Mở bảng nút bấm kiểm tra nhanh"},
     ]
 
@@ -515,6 +520,9 @@ class TelegramHealthBot:
             ],
             [
                 {"text": "🔄 Cập nhật Code & Quét QA/QC (git pull)", "callback_data": "cmd_update"},
+            ],
+            [
+                {"text": "🧹 Xả hàng chờ cũ chưa đăng (/flush_queue)", "callback_data": "cmd_flush_queue"},
             ],
         ]
     }
@@ -736,6 +744,158 @@ class TelegramHealthBot:
         except Exception as exc:
             return f"⚠️ Không thể chạy báo cáo M_TREND lúc này: {exc}"
 
+    def execute_flush_unpublished_queue(self) -> str:
+        """
+        Safely purge ONLY unpublished queued scripts (`SCRIPT_APPROVED` / `FAILED_NEEDS_REWRITE`)
+        and completely unposted `RENDERED` videos (`published_platforms == []`) so the very next
+        scheduled tick produces fresh Native 9:16 v4 scripts & videos.
+        Preserves 100% of:
+          - `PUBLISHED` history (`m5_publish_state.json`, `sku_registry.json` for published videos)
+          - Any partially-published crash-resume video (`published_platforms` non-empty)
+          - Cloudflare short links (`short_links_registry.json`)
+        """
+        host = platform.node().split(".")[0] or "Mac"
+        arch = platform.machine()
+        mac_ver = platform.mac_ver()[0] or "N/A"
+
+        lock = SingleInstanceLock(PIPELINE_LOCK_PATH)
+        if not lock.acquire():
+            return (
+                "⏳ PIPELINE ĐANG BẬN XỬ LÝ (RENDER / UPLOAD)\n\n"
+                f"💻 Máy: {host} ({arch} / macOS {mac_ver})\n"
+                "• Tiến trình `run_daily_pipeline` đang chạy dở.\n"
+                "• Vui lòng bấm lại nút '🧹 Xả hàng chờ cũ chưa đăng' sau 30–60 giây!"
+            )
+
+        try:
+            from pipeline.publish_packager import PublishPackager
+            from pipeline.sku_registry import SKURegistryManager
+            from pipeline.video_registry import VideoRegistryManager
+
+            vreg = VideoRegistryManager(registry_path=DATA_DIR / "video_registry.json")
+            sreg = SKURegistryManager(registry_path=DATA_DIR / "sku_registry.json")
+            qm = DailyQuotaManager(state_path=DATA_DIR / "daily_quota_state.json")
+
+            raw = safe_load_json(vreg.registry_path, lambda: {"version": "1.0.0", "items": {}})
+            items = raw.get("items") if isinstance(raw, dict) and isinstance(raw.get("items"), dict) else {}
+
+            kept_ids: set[str] = set()
+            purged_rendered_ids: List[str] = []
+            purged_script_ids: List[str] = []
+
+            for sid, item in list(items.items()):
+                if not isinstance(item, dict):
+                    vreg.delete_entry(sid)
+                    continue
+                pub_plats = list(item.get("published_platforms") or [])
+                if item.get("status") == "PUBLISHED" or len(pub_plats) > 0:
+                    kept_ids.add(sid)
+                    continue
+
+                was_rendered = item.get("status") == "RENDERED"
+                vp = MacOSLegacyRuntime.resolve_portable_video_path(item.get("video_path"), sid)
+                if vp.exists():
+                    try:
+                        vp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+                vreg.delete_entry(sid)
+                vreg.purge_script_from_m2_m3_files(sid)
+                qm.refund_rejected_or_deleted_video(sid)
+                sreg.refund_rejected_video_skus(sid)
+
+                if was_rendered:
+                    purged_rendered_ids.append(sid)
+                else:
+                    purged_script_ids.append(sid)
+
+            # Also sweep any leftover draft/audit entries in m2_script_drafts.json & m3_approved_scripts.json
+            m2_path = DATA_DIR / "m2_script_drafts.json"
+            if m2_path.exists():
+                m2_raw = safe_load_json(m2_path, lambda: {})
+                if isinstance(m2_raw, dict) and isinstance(m2_raw.get("script_drafts"), list):
+                    m2_raw["script_drafts"] = [
+                        d for d in m2_raw["script_drafts"]
+                        if isinstance(d, dict) and d.get("script_id") in kept_ids
+                    ]
+                    atomic_write_json(m2_path, m2_raw)
+
+            m3_path = DATA_DIR / "m3_approved_scripts.json"
+            if m3_path.exists():
+                m3_raw = safe_load_json(m3_path, lambda: {})
+                if isinstance(m3_raw, dict) and isinstance(m3_raw.get("audited_scripts"), list):
+                    m3_raw["audited_scripts"] = [
+                        s for s in m3_raw["audited_scripts"]
+                        if isinstance(s, dict) and s.get("script_id") in kept_ids
+                    ]
+                    atomic_write_json(m3_path, m3_raw)
+
+            # Refund today's script quota for purged unpublished scripts so M0->M3 can replenish immediately
+            all_purged = set(purged_rendered_ids) | set(purged_script_ids)
+            q_state = safe_load_json(qm.state_path, lambda: {"days": {}})
+            if isinstance(q_state, dict) and isinstance(q_state.get("days"), dict):
+                q_changed = False
+                for _, day_b in q_state["days"].items():
+                    if not isinstance(day_b, dict):
+                        continue
+                    app_ids = day_b.get("approved_script_ids")
+                    if isinstance(app_ids, list):
+                        filtered_app = [x for x in app_ids if x not in all_purged]
+                        if len(filtered_app) != len(app_ids):
+                            day_b["approved_script_ids"] = filtered_app
+                            q_changed = True
+                if q_changed:
+                    atomic_write_json(qm.state_path, q_state)
+
+            # Clear M4.5 audit cache & unposted M4 output / M5 stage payloads, then rebuild clean publish pack
+            (DATA_DIR / "m4_5_video_qaqc_report.json").unlink(missing_ok=True)
+            m4_out_path = DATA_DIR / "m4_production_output.json"
+            if m4_out_path.exists():
+                m4_raw = safe_load_json(m4_out_path, lambda: {})
+                if isinstance(m4_raw, dict) and isinstance(m4_raw.get("rendered_videos"), list):
+                    m4_raw["rendered_videos"] = [
+                        rv for rv in m4_raw["rendered_videos"]
+                        if isinstance(rv, dict) and rv.get("script_id") in kept_ids
+                    ]
+                    atomic_write_json(m4_out_path, m4_raw)
+
+            payloads_dir = PROJECT_ROOT / "output" / "publish_pack" / "m5_payloads"
+            if payloads_dir.exists():
+                for pf in payloads_dir.glob("*.json"):
+                    if not any(pf.name.startswith(f"{kid}_") for kid in kept_ids):
+                        pf.unlink(missing_ok=True)
+
+            try:
+                PublishPackager().build_publish_pack()
+            except Exception:
+                pass
+            try:
+                StorageGarbageCollector().sweep_all()
+            except Exception:
+                pass
+
+            m5_state = safe_load_json(DATA_DIR / "m5_publish_state.json", lambda: {})
+            pub_history_cnt = len((m5_state.get("published_videos") or {}) if isinstance(m5_state, dict) else {})
+
+            fresh_status = self.inspector.build_status_quota_report()
+            return "\n".join(
+                [
+                    "🧹 ĐÃ XẢ SẠCH HÀNG CHỜ CŨ CHƯA ĐĂNG!",
+                    f"💻 Máy: {host} ({arch} / macOS {mac_ver})",
+                    f"• Đã xóa video khung cũ chưa đăng (`RENDERED`): {len(purged_rendered_ids)} video",
+                    f"• Đã xóa kịch bản tồn kiểu cũ (`SCRIPT_APPROVED`): {len(purged_script_ids)} kịch bản",
+                    f"• Đã hoàn lại quota kịch bản/render hôm nay cho các mục vừa dọn.",
+                    f"• An toàn 100%: Giữ nguyên lịch sử {pub_history_cnt} bài đã đăng (`m5_publish_state` & `sku_registry` cooldown)"
+                    + (f" + {len(kept_ids)} bài đang đăng dở." if kept_ids else "."),
+                    "👉 Ở chu kỳ phút :18 / :53 kế tiếp, hệ thống sẽ lập tức sinh kịch bản đa phong cách & render chuẩn Native 9:16 mới!",
+                    "",
+                    fresh_status,
+                ]
+            )
+        finally:
+            lock.release()
+
     def _render_reply_for_action(self, action: str) -> str:
         act = (action or "").strip().lower()
         if act in ("/health", "cmd_health"):
@@ -751,17 +911,24 @@ class TelegramHealthBot:
         if act in ("/update", "cmd_update"):
             _, rep = self.execute_remote_update_and_qaqc(chat_id=None)
             return rep
+        if act in ("/flush_queue", "cmd_flush_queue"):
+            return self.execute_flush_unpublished_queue()
         return (
             "🤖 BẢNG ĐIỀU KHIỂN & SỨC KHỎE HỆ THỐNG\n"
             "Chọn một nút bên dưới hoặc dùng các lệnh ở nút Menu:"
         )
 
-    def _load_offset(self) -> int:
+    def _load_bot_state(self) -> Dict[str, Any]:
         st = safe_load_json(BOT_STATE_PATH, lambda: {"offset": 0})
-        return int(st.get("offset", 0)) if isinstance(st, dict) else 0
+        return st if isinstance(st, dict) else {"offset": 0}
+
+    def _load_offset(self) -> int:
+        return int(self._load_bot_state().get("offset", 0))
 
     def _save_offset(self, offset: int) -> None:
-        atomic_write_json(BOT_STATE_PATH, {"offset": int(offset)}, keep_backup=False)
+        st = self._load_bot_state()
+        st["offset"] = int(offset)
+        atomic_write_json(BOT_STATE_PATH, st, keep_backup=False)
 
     def run_daemon(self) -> int:
         if not self.notifier.is_configured():
@@ -784,6 +951,17 @@ class TelegramHealthBot:
 
         offset = self._load_offset()
         allowed_chat = str(self.notifier.chat_id).strip()
+
+        st_boot = self._load_bot_state()
+        if allowed_chat and st_boot.get("menu_version") != self.MENU_SCHEMA_VERSION:
+            st_boot["menu_version"] = self.MENU_SCHEMA_VERSION
+            atomic_write_json(BOT_STATE_PATH, st_boot, keep_backup=False)
+            self.send_with_menu(
+                allowed_chat,
+                "🆕 ĐÃ NẠP MENU ĐIỀU KHIỂN MỚI (REELS v4 NATIVE 9:16)\n"
+                "• Nút '🧹 Xả hàng chờ cũ chưa đăng (/flush_queue)' đã sẵn sàng ngay bên dưới.\n"
+                "• Bấm nút đó để dọn sạch các kịch bản/video khung cũ tồn đọng (giữ nguyên 100% lịch sử bài PUBLISHED).",
+            )
 
         while True:
             try:
@@ -840,7 +1018,7 @@ class TelegramHealthBot:
                                 except OSError:
                                     pass
                                 os.execv(sys.executable, [sys.executable, "-m", "pipeline.telegram_health_bot", "--daemon"])
-                        elif cmd in ("/start", "/menu", "/health", "/modules", "/errors", "/status", "/trend", "/help"):
+                        elif cmd in ("/start", "/menu", "/health", "/modules", "/errors", "/status", "/trend", "/flush_queue", "/help"):
                             reply = self._render_reply_for_action(cmd)
                             self.send_with_menu(allowed_chat, reply)
             except urllib.error.HTTPError as exc:
@@ -864,7 +1042,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--print-report",
-        choices=["health", "modules", "errors", "status", "trend", "update"],
+        choices=["health", "modules", "errors", "status", "trend", "update", "flush_queue"],
         default=None,
         help="Print a health report locally to stdout without starting getUpdates polling.",
     )

@@ -10,7 +10,7 @@
 |---|---|---|---|
 | **1** | Vùng xem video bị thu nhỏ ở giữa, chừa dải trống lớn trên/dưới; hoặc khi phóng full-screen thì **sản phẩm bị cắt cụt (cutoff)**, **phụ đề gốc nước ngoài bị xén nửa chữ** trông rất nghiệp dư. | - Layout cũ nhốt clip `16:9` vào khung hộp nhỏ (~26% diện tích màn hình).<br>- Ép/crop clip ngang `16:9` sang dọc `9:16` làm zoom `~3.15x`, mất 68% chiều ngang.<br>- `yt-dlp ytsearch --flat-playlist` chỉ lấy `videoRenderer` (video ngang) và **bỏ sót hoàn toàn kệ `shortsLockupViewModel` (`/shorts/<id>`)** của YouTube. | - Quét trực tiếp HTML trang tìm kiếm YouTube để thu hoạch **YouTube Shorts gốc dọc `9:16` (`1080×1920`)** của hãng & hands-on sạch.<br>- Nguồn `9:16`: Render **`0%` Crop, `0%` Zoom** (`scale=1080:1920`).<br>- Fallback hiếm `16:9`: Giữ **trọn chiều rộng `1080px`** trên nền tối mờ, tuyệt đối cấm zoom cắt hai bên. |
 | **2** | Ảnh **Thumbnail mở màn** trên Facebook Reels mờ nhòe, dính bảng cảnh báo chữ đỏ hoặc không thấy rõ sản phẩm là gì; chữ tiêu đề tách rời khỏi video. | - Không khóa khung hình `t=0s` vào cảnh cận cảnh sản phẩm sắc nét.<br>- Thiếu tham số `"thumb_offset": "0"` khi publish Facebook Reels.<br>- Tách vùng text ra ngoài khung hình video. | - Đưa toàn bộ chữ vào **thanh kính mờ In-Video (Translucent Glass Pill)** gọn ở 12% đỉnh video (`Giá + Tên SKU` mở màn -> `Điểm ăn tiền` -> `Chấm điểm`).<br>- Khóa AI Vision Beat 1 chọn cảnh cận cảnh SKU rõ nét ngay từ `0.0s` + truyền `"thumb_offset": "0"` ở `M5`. |
-| **3** | Giọng đọc AI (`gemini-3.8-flash-tts`) **đọc thành tiếng luôn câu hướng dẫn giọng** ở đầu video; fallback TikTok TTS lỗi chứng chỉ SSL. | - Nối chuỗi `style_prompt + text` kiểu cũ trong `generateContent` khiến model 3.8 TTS hiểu nhầm chỉ dẫn phong cách là lời thoại.<br>- Endpoint mirror `ottsy.weilbyte.dev` hết hạn SSL. | - Chuyển sang `POST /v1beta/interactions`: tách riêng chỉ dẫn giọng vào `annotations: [{"type": "speech_metadata", "style": "..."}]` và lời thoại vào `text` + `<short pause>`.<br>- Đổi mirror TikTok TTS sang `tiktok-tts.weilnet.workers.dev` kèm `cacert.pem`. |
+| **3** | Giọng đọc AI (`gemini-3.8-flash-tts`) **đọc thành tiếng luôn câu hướng dẫn giọng** ở đầu video; fallback TikTok TTS đôi lúc lỗi endpoint đơn lẻ. | - Nối chuỗi `style_prompt + text` kiểu cũ trong `generateContent` khiến model 3.8 TTS hiểu nhầm chỉ dẫn phong cách là lời thoại.<br>- Chỉ gán cố định 1 URL mirror TikTok TTS duy nhất. | - Chuyển sang `POST /v1beta/interactions`: tách riêng chỉ dẫn giọng vào `input[].content[].annotations: [{"type": "speech_metadata", "style": "..."}]` kèm `"response_format": {"type": "audio"}` và `"generation_config": {"speech_config": [{"voice": ...}]}`.<br>- Dùng mảng xoay vòng nhiều mirror TikTok TTS (`ottsy.weilbyte.dev` -> `tiktok-tts.weilnet.workers.dev`) kèm `cacert.pem`. |
 | **4** | Kịch bản "1 màu" nhàm tai (*"Khoan vội mua..."*, *"Điểm trừ thực tế là..."*), dài lê thê, lời bình lệch cảnh hình, hoặc dễ dùng từ tâng bốc quá đà. | - Prompt đóng khung 1 công thức mở bài, target `135–160` từ quá dài cho Reels.<br>- `visual_instruction_vi` chung chung, thiếu danh sách cấm từ phóng đại (*hyperbole*). | - Cô đọng nhịp Reels **`75–120` từ (`~22–32s`)**, xoay vòng **6 Persona / Góc mở bài** khác biệt.<br>- Bắt buộc mỗi beat gắn hành động vật lý khớp lời bình.<br>- Khóa cứng **100% thông số thật từ M1** + cấm tuyệt đối từ ngữ nói quá (*"tuyệt đối"*, *"vô đối"*, *"thần thánh"*, *"sạch 100%"*...). |
 | **5** | Kịch bản ngắn mới bị `M3` đánh rớt oan vì thiếu từ; hoặc video bị crop lỗi / chữ bị cắt vẫn lọt qua `M4.5`. | - Các module QA/QC (`M3`, `M4.5`) vẫn giữ ngưỡng từ cũ (`>= 115` từ) và luật bố cục hộp cũ. | - **Đồng bộ `M3`:** Hạ khung từ chuẩn Reels (`68–120` từ), thêm bộ lọc Layer-1 (0 quota) chặn cả **văn mẫu 1 màu** lẫn **từ nói quá**, đối chiếu thông số M1 ở Layer-2.<br>- **Đồng bộ `M4.5`:** Chụp Ô #1 tại `~0.35s` (Thumbnail mở màn) và thêm cờ `LAYOUT_OR_SUBTITLE_DEFECT` tự động loại video bị cắt cụt máy hoặc xén nửa chữ phụ đề gốc. |
 
@@ -31,9 +31,9 @@ Trong `brand_video_gate.py` (và gọi ưu tiên đầu tiên trong cả `m0_dis
    - Bắt buộc `height > width` (ví dụ `1080×1920` hoặc `720×1280`) và `8 <= duration <= 180`.
    - Khớp chính xác `brand` và mã `model_code` (hỗ trợ cả mã chữ+số như `Z30`, `STH5030`, `SD68` và dòng `Series 5000`).
    - Loại bỏ tiêu đề chứa hashtag rác (`#capcut`, `#tiktok`, `#shopee`, `#lazada`, `#affiliate`, `#thanhly`).
-4. **Thứ tự ưu tiên nguồn trong `M4`:**
-   - **Tầng 1:** YouTube Shorts `9:16` từ kênh chính hãng (`OFFICIAL_BRAND_SHORT`, bao gồm cả hậu tố vùng như `Global`, `UK`, `USA`, `DE`, `Home Living`).
-   - **Tầng 2:** YouTube Shorts `9:16` cận cảnh sản phẩm sạch không watermark (`CLEAN_9X16_SHORT`), đã qua kiểm định Gemini Vision (`has_watermark = false`, `has_talking_head = false`).
+4. **Thứ tự ưu tiên nguồn trong `M4` (An toàn Bản quyền Đa nền tảng):**
+   - **Tầng 1 (Khuyến nghị mặc định an toàn 100% cho YouTube + Facebook + TikTok):** YouTube Shorts `9:16` từ kênh chính hãng & nhà phân phối ủy quyền (`OFFICIAL_BRAND_SHORT`, bao gồm cả hậu tố vùng như `Global`, `UK`, `USA`, `DE`, `Home Living`, `Appliances`, `Tech`).
+   - **Tầng 2 (Tùy chọn — tắt mặc định nếu kênh đăng đa nền tảng để tránh Meta Rights Manager / YouTube Copyright Match):** YouTube Shorts `9:16` cận cảnh sản phẩm sạch không watermark (`CLEAN_9X16_SHORT`), đã qua kiểm định Gemini Vision (`has_watermark = false`, `has_talking_head = false`). Với kênh cần an toàn bản quyền tuyệt đối 100%, bỏ qua Tầng 2 để fallback thẳng sang clip ngang `16:9` chính hãng đặt trọn chiều rộng `1080px` trên nền tối mờ.
    - **Khóa Pool Dọc:** Ngay khi tổng thời lượng các clip `height > width` hợp lệ đạt `>= 12.0s`, **loại bỏ hoàn toàn các clip ngang `16:9` khỏi pool** để 100% thời lượng video xuất ra là dọc nguyên bản.
 
 #### 1.3. Quy tắc Render FFmpeg Chống Cutoff Tuyệt Đối (`_render_segment_layout_b1`)
@@ -74,34 +74,40 @@ Với các model `gemini-3.8-flash-tts` và `gemini-3.8-flash-lite-tts`, **khôn
 url = "https://generativelanguage.googleapis.com/v1beta/interactions"
 joined_script_text = " <short pause> ".join(cleaned_clauses)
 
+# Lưu ý: /v1beta/interactions bắt buộc dùng input=[{"type": "user_input", ...}],
+# response_format={"type": "audio"} và generation_config (KHÔNG dùng khóa "config" vì sẽ báo lỗi HTTP 400).
 payload = {
     "model": "gemini-3.8-flash-tts",  # fallback: "gemini-3.8-flash-lite-tts"
-    "input": {
-        "type": "text",
-        "text": joined_script_text,
-        "annotations": [
-            {
-                "type": "speech_metadata",
-                "style": (
-                    "Natural, warm, engaging Vietnamese short-form product reviewer "
-                    "with crisp Southern/standard diction, lively conversational pacing, "
-                    "and authentic inflection."
-                ),
-            }
-        ],
-    },
-    "config": {
-        "response_modalities": ["AUDIO"],
-        "speech_config": {
-            "voice": voice_name,  # Ví dụ: "Despina" (nữ sáng, lôi cuốn) hoặc "Orus" (nam ấm, điềm đạm)
-            "language": "vi-vn",
-        },
+    "input": [
+        {
+            "type": "user_input",
+            "content": [
+                {
+                    "type": "text",
+                    "text": joined_script_text,
+                    "annotations": [
+                        {
+                            "type": "speech_metadata",
+                            "style": (
+                                "Natural, warm, engaging Vietnamese short-form product reviewer "
+                                "with crisp diction, lively conversational pacing, and authentic inflection."
+                            ),
+                        }
+                    ],
+                }
+            ],
+        }
+    ],
+    "response_format": {"type": "audio"},
+    "generation_config": {
+        "speech_config": [{"voice": voice_name}],  # Ví dụ: "Aoede"/"Puck" hoặc "Despina"/"Orus"
     },
 }
 ```
 - **Ưu điểm kép:**
   1. Chỉ dẫn `style` được tách hoàn toàn sang `annotations`, tuyệt đối không bao giờ bị đọc thành tiếng ở giây `0.0s`.
-  2. Toàn bộ kịch bản được tổng hợp trong **1 lần gọi duy nhất** thành mảng `outputs[].type == "audio"` (base64 RIFF `audio/wav` `24kHz`), giữ ngữ điệu xuyên suốt tự nhiên giữa các câu và chỉ tốn **1 request quota/video**. Sau đó tách mốc thời gian từng câu bằng khoảng lặng `<short pause>` (`silencedetect` hoặc tỷ lệ âm tiết có trọng số dấu câu) để đồng bộ chuyển cảnh và phụ đề chính xác.
+  2. Toàn bộ kịch bản được tổng hợp trong **1 lần gọi duy nhất** (đọc từ `body["steps"][].type == "model_output"` -> `content[].type == "audio"`, base64 RIFF `audio/wav` `24kHz`), giữ ngữ điệu xuyên suốt tự nhiên giữa các câu và chỉ tốn **1 request quota/video**. Sau đó tách mốc thời gian từng câu bằng khoảng lặng `<short pause>` (`silencedetect` hoặc tỷ lệ âm tiết có trọng số dấu câu) để đồng bộ chuyển cảnh và phụ đề chính xác.
+  3. **Fallback đa tầng:** Nếu hết quota Gemini 3.8 TTS -> thử `gemini-2.5-flash-preview-tts` -> mảng xoay vòng TikTok TTS `("https://ottsy.weilbyte.dev/api/generation", "https://tiktok-tts.weilnet.workers.dev/api/generation")` -> `Edge-TTS`.
 
 ---
 
@@ -159,6 +165,6 @@ Trong `m2_script_gen.py`, áp dụng đồng thời 4 quy tắc vào cả `syste
 
 1. **Bảo toàn tương thích máy Mac đời cũ (`macOS Big Sur 11.4`, Intel `x86_64`):**
    - Toàn bộ nâng cấp trên chỉ dùng thư viện chuẩn Python (`urllib.request`, `ssl`, `json`, `re`, `base64`, `subprocess`) và các gói sẵn có, **không đụng tới `requirements.txt`**, giữ nguyên `config/cacert.pem`, giới hạn luồng FFmpeg (`2` luồng trên CPU Dual-Core) và `nice +10`.
-2. **Xả hàng chờ kiểu cũ khi vừa cập nhật code lên máy Production:**
+2. **Xả hàng chờ kiểu cũ từ xa qua Telegram Bot (`/flush_queue`) khi vừa cập nhật code:**
    - Trên máy chạy ngầm 24/7 thường đang tồn sẵn vài kịch bản `SCRIPT_APPROVED` (viết theo lối cũ) hoặc 1–2 video `RENDERED` (render theo khung hộp nhỏ cũ) chưa đăng trong `data/video_registry.json`.
-   - Ngay sau khi `git pull`, nên dọn riêng các mục **chưa đăng** (`status != "PUBLISHED"`), xóa các file `.mp4` chưa đăng và xóa cache `m4_5_video_qaqc_report.json` (nhưng **giữ nguyên 100% các mục `PUBLISHED`**, lịch sử đăng `m5_publish_state.json` và cooldown `sku_registry.json`). Nhờ đó ngay ở chu kỳ kế tiếp, hệ thống sẽ lập tức sinh kịch bản mới và xuất video chuẩn Native `9:16` mới mà không đăng lẫn video tồn kiểu cũ.
+   - Bổ sung nút **`🧹 Xả hàng chờ cũ chưa đăng (/flush_queue)`** ngay trong `telegram_health_bot.py` (có khóa `SingleInstanceLock`): chỉ xóa các mục **chưa đăng lên bất kỳ kênh nào** (`status != "PUBLISHED"` và `published_platforms == []`), hoàn lại quota trong ngày và xóa cache `m4_5_video_qaqc_report.json`, trong khi **giữ nguyên 100% lịch sử bài đã đăng (`m5_publish_state.json` & cooldown `sku_registry.json`)** và các bài đang đăng dở 1 kênh. Khi nâng cấp từ xa qua điện thoại, chỉ cần bấm **`🔄 Cập nhật Code`** (để bot tự `git pull` + `os.execv` nạp menu mới) rồi bấm **`🧹 Xả hàng chờ cũ chưa đăng`** là chu kỳ kế tiếp áp dụng chuẩn Native `9:16` mới ngay lập tức.
