@@ -69,7 +69,8 @@ def build_video_storyboard_jpeg(
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     duration = float(frame_count / fps) if fps > 0 and frame_count > 0 else 0.0
 
-    sample_ratios = (0.10, 0.26, 0.42, 0.58, 0.74, 0.90)
+    # Frame #1 at 1.5% (~0.35s) explicitly audits the Facebook Reels opening thumbnail (`thumb_offset=0`)!
+    sample_ratios = (0.015, 0.22, 0.40, 0.58, 0.76, 0.92)
     cell_w, cell_h = 320, 568
     grid_w = cell_w * 3 + 16
     grid_h = cell_h * 2 + 12
@@ -340,17 +341,21 @@ class M45VideoQAQCEngine:
                 audited_at=now_iso,
             )
 
-        # Layer 2: Gemini Full-Flash Multimodal Vision Inspection on the 6-frame Storyboard JPEG
+        # Layer 2: Gemini Multimodal Vision Inspection on the 6-frame Full-Screen 9:16 Reels Storyboard JPEG
         system_instruction = (
-            "Bạn là Giám khảo Kiểm định Hình ảnh Video Khắt khe (Module M4.5 AI Vision QA/QC).\n"
-            "Bạn được cung cấp 1 tấm ảnh Storyboard 3x2 gồm 6 khung hình cắt ra từ video 9:16 (Layout B1: phần giữa là khung hình video sản phẩm 16:9, phía trên là nền mờ/thẻ thông tin của kênh, phía dưới là phụ đề tiếng Việt của kênh).\n"
+            "Bạn là Giám khảo Kiểm định Hình ảnh Video Khắt khe (Module M4.5 AI Vision QA/QC — Chuẩn Full-Screen 9:16 Reels).\n"
+            "Bạn được cung cấp 1 tấm ảnh Storyboard 3x2 gồm 6 khung hình cắt từ video dọc 9:16 (`1080x1920`), trong đó Ô #1 (~0.3s) là khung hình Thumbnail mở màn trên Facebook Reels.\n"
+            "Giao diện hợp lệ của kênh chúng ta gồm: video sản phẩm dọc Full-Screen 9:16 (hoặc khung ngang trọn chiều rộng 1080px trên nền tối mịn nếu nguồn ngang), thanh kính mờ bo góc nhỏ gọn ở phía trên cùng (ghi giá + tên SKU / 'ĐIỂM ĂN TIỀN' / 'CHẤM .../10') và 1 dòng phụ đề tiếng Việt gọn gàng có nền tối mờ ở 1/3 dưới.\n\n"
             "NHIỆM VỤ CỐT LÕI (BẮT LỖI TUYỆT ĐỐI, KHÔNG NƯƠNG TAY):\n"
-            "1. KIỂM TRA ĐÚNG SẢN PHẨM (`is_matching_product_footage`): Nhìn kỹ vào KHUNG HÌNH VIDEO 16:9 Ở GIỮA trong cả 6 ô (#1..#6). Hình ảnh đó có thực sự đang quay đúng sản phẩm/nhóm thiết bị được mô tả trong kịch bản hay không?\n"
-            "   - Nếu khung hình ở giữa lại là: cảnh phim chiến tranh, lính tráng, súng đạn, phim điện ảnh, hoạt hình, chơi game, xe cộ, hoặc một món đồ hoàn toàn khác không liên quan đến kịch bản -> BẮT BUỘC đặt `is_matching_product_footage = false` và `product_visual_match_score = 0.0`!\n"
+            "1. KIỂM TRA ĐÚNG LOẠI SẢN PHẨM & THUMBNAIL MỞ MÀN (`is_matching_product_footage`):\n"
+            "   - Quan sát kỹ Ô #1 (Thumbnail) và các ô #2..#6: Hình ảnh có thực sự quay ĐÚNG sản phẩm / đúng loại thiết bị gia dụng mô tả trong kịch bản không?\n"
+            "   - BẮT BUỘC đặt `is_matching_product_footage = false` và `product_visual_match_score = 0.0` nếu: quay SAI loại thiết bị (VD kịch bản là máy sấy giày nhưng hình lại là tủ sấy bát / cây nước nóng lạnh), cảnh bị làm mờ nhòe kèm hộp chữ cảnh báo đỏ, hoặc cảnh phim ảnh / hoạt hình / game / phòng trống không có sản phẩm!\n"
             "2. KIỂM TRA LOGO RÁC / CAPCUT / TIKTOK / SHOP BÊN THỨ 3 (`has_capcut_or_tiktok_or_shop_watermark`):\n"
-            "   - Lưu ý: Thẻ bo góc tiếng Việt ở phần nền mờ phía trên (VD: 'THỰC DỤNG • ĐÁNG TIỀN', 'CHỐT NHANH TRƯỚC KHI MUA', 'LƯU Ý THỰC TẾ') và dòng phụ đề tiếng Việt ở phía dưới là giao diện hợp lệ của chính kênh chúng ta (KHÔNG phải watermark rác).\n"
-            "   - Nhưng nếu bên trong KHUNG HÌNH VIDEO 16:9 Ở GIỮA xuất hiện logo **CapCut**, logo/ID **TikTok**, **Douyin**, bảng số điện thoại hotline cửa hàng, hoặc watermark kênh review bên thứ 3 -> BẮT BUỘC đặt `has_capcut_or_tiktok_or_shop_watermark = true` và `watermark_cleanliness_score = 0.0`!\n"
-            "3. KIỂM TRA CHUẨN FACELESS (`has_talking_head_human_reviewer`): Nếu có bàn tay thao tác với sản phẩm hoặc người mẫu dùng sản phẩm ở góc xa trong TVC hãng thì HỢP LỆ (`false`). Chỉ đặt `true` nếu là cảnh YouTuber/Reviewer đang ngồi nhìn thẳng ống kính nói chuyện (talking head)."
+            "   - Thanh kính mờ tiếng Việt ở phía trên và phụ đề tiếng Việt ở phía dưới là giao diện hợp lệ của kênh (KHÔNG phải watermark rác).\n"
+            "   - Nhưng nếu xuất hiện logo **CapCut**, logo/ID **TikTok**, **Douyin**, bảng số điện thoại hotline cửa hàng/điện máy, hoặc logo kênh review bên thứ 3 -> BẮT BUỘC đặt `has_capcut_or_tiktok_or_shop_watermark = true` và `watermark_cleanliness_score = 0.0`!\n"
+            "3. KIỂM TRA CHUẨN FACELESS (`has_talking_head_human_reviewer`): Bàn tay cầm/thao tác sản phẩm thì HỢP LỆ (`false`). Nếu có mặt YouTuber/KOL ngồi nói chuyện trước ống kính -> đặt `true`.\n"
+            "4. KIỂM TRA CẮT CỤT SẢN PHẨM & RÁC PHỤ ĐỀ GỐC (`layout_and_subtitles_clean`):\n"
+            "   - BẮT BUỘC đặt `layout_and_subtitles_clean = false` và `layout_quality_score <= 8.0` nếu video bị phóng to/cắt cúp làm mất phần lớn thân sản phẩm một cách nghiệp dư, HOẶC có các dòng chữ/phụ đề tiếng nước ngoài to đùng bị cắt cụt nửa chữ (VD: 'Autopulizia...', 'team horizontall', 'Get it now') đè lên hình gây rối mắt!"
         )
 
         prompt = f"""
@@ -401,29 +406,35 @@ Hãy quan sát kỹ tấm ảnh Storyboard 6 khung hình đính kèm và xuất 
 
         status = "APPROVED_VIDEO" if is_approved else "REJECTED_BAD_VIDEO"
         bl_ids: List[str] = []
-        if not is_approved and purge_on_reject:
+        if not is_approved:
             reject_reason = (
                 f"[{', '.join(defects) or 'LOW_VISUAL_SCORE'}] {verdict.auditor_verdict_vi} "
                 f"(Nhận diện trong hình: {verdict.detected_visual_content_vi})"
             )
-            bl_ids = self._purge_rejected_video_and_blacklist_sources(
-                entry.script_id, vpath, src_vids, reject_reason
-            )
-            print(
-                f"[M4.5 VIDEO QA/QC] 🚫 LOẠI & XÓA VIDEO LỖI `{entry.script_id}` ({total_score}/100): {reject_reason} "
-                f"| Blacklisted YouTube IDs={bl_ids}",
-                flush=True,
-            )
-            TelegramNotifier().notify_pipeline_event(
-                "🛡️ M4.5 CHẶN & XÓA VIDEO LỖI HÌNH ẢNH",
-                [
-                    f"🎬 Video bị chặn: {entry.script_id}",
-                    f"📦 Sản phẩm kỳ vọng: {expected_summary}",
-                    f"👁️ AI Vision nhìn thấy: {verdict.detected_visual_content_vi}",
-                    f"🚨 Lý do loại ({total_score}/100): {verdict.auditor_verdict_vi}",
-                    f"⛔ Đã khóa vĩnh viễn YouTube ID: {bl_ids or src_vids}",
-                ],
-            )
+            if purge_on_reject:
+                bl_ids = self._purge_rejected_video_and_blacklist_sources(
+                    entry.script_id, vpath, src_vids, reject_reason
+                )
+                print(
+                    f"[M4.5 VIDEO QA/QC] 🚫 LOẠI & XÓA VIDEO LỖI `{entry.script_id}` ({total_score}/100): {reject_reason} "
+                    f"| Blacklisted YouTube IDs={bl_ids}",
+                    flush=True,
+                )
+                TelegramNotifier().notify_pipeline_event(
+                    "🛡️ M4.5 CHẶN & XÓA VIDEO LỖI HÌNH ẢNH",
+                    [
+                        f"🎬 Video bị chặn: {entry.script_id}",
+                        f"📦 Sản phẩm kỳ vọng: {expected_summary}",
+                        f"👁️ AI Vision nhìn thấy: {verdict.detected_visual_content_vi}",
+                        f"🚨 Lý do loại ({total_score}/100): {verdict.auditor_verdict_vi}",
+                        f"⛔ Đã khóa vĩnh viễn YouTube ID: {bl_ids or src_vids}",
+                    ],
+                )
+            else:
+                print(
+                    f"[M4.5 VIDEO QA/QC] 🚫 LOẠI VIDEO LỖI (DRY-RUN) `{entry.script_id}` ({total_score}/100): {reject_reason}",
+                    flush=True,
+                )
         else:
             print(
                 f"[M4.5 VIDEO QA/QC] ✅ ĐẠT CHUẨN HÌNH ẢNH `{entry.script_id}` ({total_score}/100): "

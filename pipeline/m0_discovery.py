@@ -1159,12 +1159,18 @@ Hãy tổng hợp và xuất ra 4-5 ứng viên cạnh tranh đa thương hiệu
                 flush=True,
             )
 
-            # Run targeted official brand YouTube queries for all candidates in parallel
+            # Run targeted Native 9:16 Shorts discovery FIRST, then horizontal official queries if needed
             def _fetch_cand_clips(item_cand) -> List[YouTubeEvidenceClip]:
-                q_official = f"{item_cand.brand} {item_cand.model_code or ''} official".strip()
-                raw_clips = _single_ytdlp_query(q_official, 3) + _single_ytdlp_query(
-                    item_cand.specific_youtube_search_query_vi, 2
+                native_shorts = self.brand_gate.discover_native_9x16_shorts_for_sku(
+                    brand=item_cand.brand,
+                    model_code=item_cand.model_code,
+                    max_clips=3,
                 )
+                raw_clips = list(native_shorts)
+                if len(raw_clips) < 2:
+                    q_official = f"{item_cand.brand} {item_cand.model_code or ''} official".strip()
+                    raw_clips.extend(_single_ytdlp_query(q_official, 3))
+                    raw_clips.extend(_single_ytdlp_query(item_cand.specific_youtube_search_query_vi, 2))
                 return self.brand_gate.filter_and_resolve_official_clips(
                     brand=item_cand.brand,
                     model_code=item_cand.model_code,

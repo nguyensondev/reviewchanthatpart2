@@ -53,8 +53,8 @@ INPUT_M2_PATH = DATA_DIR / "m2_script_drafts.json"
 INPUT_M1_PATH = DATA_DIR / "m1_qualified_skus.json"
 OUTPUT_M3_PATH = DATA_DIR / "m3_approved_scripts.json"
 
-DEFAULT_SPEAKING_RATE_WPS = 3.9
-MIN_BEAT_DURATION_SEC = 5.0
+DEFAULT_SPEAKING_RATE_WPS = 3.8
+MIN_BEAT_DURATION_SEC = 3.6
 MAX_ONSCREEN_WORDS = 8
 MIN_PASSING_QAQC_SCORE = 82.0
 
@@ -150,6 +150,9 @@ def _sanitize_brand_and_tech_terms(text: str) -> str:
         (r"\bô[-\s]*em\b", "OEM"),
         (r"\bVết[-\s]*hát\s+Hai[-\s]*mươi\b", "WH-20"),
         (r"\bmô[-\s]*đen\b", "model"),
+        (r"\bĐờ[-\s]*rim[-\s]*mi\b", "Dreame"),
+        (r"\bPhi[-\s]*líp\b", "Philips"),
+        (r"\bát[-\s]*quát\b", "AW"),
     ]
     for pat, rep in replacements:
         s = re.sub(pat, rep, s, flags=re.IGNORECASE)
@@ -261,11 +264,12 @@ class M3QAQCEngine:
             )
 
         is_fast_micro = draft.narrative_angle == "FAST_25S_MICRO_LOOP"
-        min_total_words = 75 if is_fast_micro else 115
-        max_total_words = 135 if is_fast_micro else 230
-        min_dur_s = 20.0 if is_fast_micro else 28.0
-        max_dur_s = 35.0 if is_fast_micro else 58.0
-        min_beat_words = 12 if is_fast_micro else 16
+        is_multi_sku = draft.script_format != "SINGLE_SKU_DEEP_DIVE"
+        min_total_words = 68 if is_fast_micro else 75
+        max_total_words = 120 if is_fast_micro else (175 if is_multi_sku else 150)
+        min_dur_s = 18.0 if is_fast_micro else 20.0
+        max_dur_s = 34.0 if is_fast_micro else (48.0 if is_multi_sku else 42.0)
+        min_beat_words = 10 if is_fast_micro else 11
 
         if draft.total_word_count < min_total_words:
             issues.append(
@@ -275,9 +279,9 @@ class M3QAQCEngine:
                     beat_index=None,
                     description_vi=(
                         f"Kịch bản quá ngắn và sơ sài ({draft.total_word_count} từ < {min_total_words} từ), "
-                        "chưa đủ chiều sâu để làm nổi bật các highlight đắt giá của SKU."
+                        "chưa đủ làm nổi bật điểm sáng cốt lõi và lưu ý thực tế của SKU."
                     ),
-                    resolution_applied_vi="Đánh FAILED_NEEDS_REWRITE yêu cầu M2 viết sâu sắc hơn.",
+                    resolution_applied_vi="Đánh FAILED_NEEDS_REWRITE yêu cầu M2 viết đủ ý trong khoảng 80–115 từ.",
                 )
             )
         elif draft.total_word_count > max_total_words:
@@ -287,12 +291,12 @@ class M3QAQCEngine:
                     severity="NEEDS_M2_REWRITE",
                     beat_index=None,
                     description_vi=(
-                        f"Kịch bản quá dài so với định dạng `{draft.narrative_angle}` ({draft.total_word_count} từ > {max_total_words} từ)."
+                        f"Kịch bản quá dài lê thê so với chuẩn Reels 9:16 `{draft.narrative_angle}` ({draft.total_word_count} từ > {max_total_words} từ)."
                     ),
                     resolution_applied_vi=(
-                        "Đánh FAILED_NEEDS_REWRITE yêu cầu M2 cô đọng lại trong vùng 85–110 từ."
+                        "Đánh FAILED_NEEDS_REWRITE yêu cầu M2 cô đọng lại súc tích trong vùng 75–95 từ."
                         if is_fast_micro
-                        else "Đánh FAILED_NEEDS_REWRITE yêu cầu M2 cô đọng lại trong vùng 130–190 từ."
+                        else "Đánh FAILED_NEEDS_REWRITE yêu cầu M2 cô đọng lại súc tích trong vùng 85–120 từ (~23–30 giây)."
                     ),
                 )
             )
@@ -361,12 +365,35 @@ class M3QAQCEngine:
                 )
 
         banned_ai_phrases = (
+            "khoan vội mua",
+            "khoan xuống tiền",
+            "đừng vội mua",
+            "sai lầm lớn nhất khi mua",
+            "điểm trừ thực tế là",
+            "nhược điểm thực tế là",
             "mẫu á quân",
             "mẫu quán quân",
             "kẻ làm nền",
             "sản phẩm hoàn thiện chắc chắn từ",
             "giải pháp chuẩn chỉnh nhất chính là",
             "hãy đầu tư nghiêm túc vào",
+        )
+        banned_hyperbole_phrases = (
+            "tuyệt đối 100%",
+            "sạch tuyệt đối",
+            "chống rối tuyệt đối",
+            "khử mùi tuyệt đối",
+            "diệt khuẩn tuyệt đối",
+            "vô đối",
+            "thần thánh",
+            "nhất thế giới",
+            "không có đối thủ",
+            "dùng cả đời",
+            "vĩnh viễn không hỏng",
+            "hoàn hảo không tì vết",
+            "xóa sổ hoàn toàn",
+            "xóa sổ 100%",
+            "chấp hết mọi",
         )
         for beat in draft.beats:
             vo_low = beat.voiceover_vi.lower()
@@ -378,11 +405,27 @@ class M3QAQCEngine:
                         severity="NEEDS_M2_REWRITE",
                         beat_index=beat.beat_index,
                         description_vi=(
-                            f"Phân cảnh #{beat.beat_index} dùng cụm từ văn mẫu AI / thuật ngữ nội bộ "
+                            f"Phân cảnh #{beat.beat_index} dùng câu văn mẫu '1 màu' rập khuôn bị cấm "
                             f"({', '.join(repr(x) for x in matched_ai)})."
                         ),
                         resolution_applied_vi=(
-                            "Đánh FAILED_NEEDS_REWRITE yêu cầu M2 đổi sang văn nói đời thường tự nhiên của reviewer thật."
+                            "Đánh FAILED_NEEDS_REWRITE yêu cầu M2 đổi sang văn nói đời thường tươi mới đúng cá tính format."
+                        ),
+                    )
+                )
+            matched_hype = [p for p in banned_hyperbole_phrases if p in vo_low]
+            if matched_hype:
+                issues.append(
+                    QAQCIssueItem(
+                        issue_category="FACT_HALLUCINATION",
+                        severity="NEEDS_M2_REWRITE",
+                        beat_index=beat.beat_index,
+                        description_vi=(
+                            f"Phân cảnh #{beat.beat_index} dùng từ phóng đại / nói quá thiếu trung thực "
+                            f"({', '.join(repr(x) for x in matched_hype)})."
+                        ),
+                        resolution_applied_vi=(
+                            "Đánh FAILED_NEEDS_REWRITE yêu cầu M2 diễn đạt chừng mực, khách quan đúng thông số thật M1."
                         ),
                     )
                 )
@@ -520,11 +563,11 @@ class M3QAQCEngine:
         system_instruction = (
             "Bạn là Giám khảo Kiểm định Chất lượng Kịch bản Khắt khe & Khách quan (Module M3 QA/QC) đối chiếu kịch bản M2 với hồ sơ gốc M1.\n"
             "NHIỆM VỤ CỐT LÕI (KHÓ TÍNH, CÔNG TÂM, KHÔNG DỄ DÃI CHO QUA KỊCH BẢN SƠ SÀI):\n"
-            "1. ĐỐI CHIẾU SỰ THẬT (`FACT_HALLUCINATION`): Mọi thông số kỹ thuật, chất liệu, công suất, giá bán phải KHỚP 100% với HỒ SƠ M1. Nếu M2 tự bịa thông số/giá (VD biến cối kéo tay nhựa PS 180ml 89k thành máy điện thủy tinh 500ml 300W 250k), "
+            "1. CHỐNG CHÉM GIÓ THÔNG SỐ & CHỐNG NÓI QUÁ (`FACT_HALLUCINATION` — ZERO TOLERANCE): Mọi thông số kỹ thuật, chất liệu, công suất, lực hút, thời gian, giá bán phải KHỚP 100% với HỒ SƠ M1 (thông số nào M1 không có thì CẤM tự bịa). Đồng thời CẤM TUYỆT ĐỐI ngôn từ phóng đại/tâng bốc lố ('tuyệt đối', 'vô đối', 'thần thánh', 'nhất thế giới', 'chấp hết mọi', 'hoàn hảo 100%'). Nếu M2 tự bịa số liệu hoặc nói quá sự thật, "
             "BẮT BUỘC gắn lỗi `FACT_HALLUCINATION` (`severity=\"NEEDS_M2_REWRITE\"`), chấm `fact_accuracy_score <= 12.0`, đặt `needs_m2_rewrite = true` và ghi rõ yêu cầu sửa vào `rewrite_instructions_for_m2_vi` (đồng thời vẫn điền bản sửa đúng trong `beats_patched` với `was_auto_patched=true`).\n"
-            "2. KIỂM TRA NHƯỢC ĐIỂM THẬT & SỰ CÔNG TÂM (`MISSING_HONEST_CAVEAT`): Kịch bản BẮT BUỘC phải nêu rõ đúng nhược điểm thực tế từ M1 ở Beat 4 `HONEST_CAVEAT` (hoặc mở màn ngay ở Beat 1 rồi giải thích thêm ở Beat 4 đối với format `REVERSE_CAVEAT_FIRST`) trong ngữ cảnh khách quan (ai cần lưu ý, vì sao chấp nhận được). "
-            "Nếu M2 che giấu nhược điểm hoặc khen hoàn hảo tuyệt đối, BẮT BUỘC gắn `MISSING_HONEST_CAVEAT` (`severity=\"NEEDS_M2_REWRITE\"`), chấm `honest_caveat_score <= 10.0`, đặt `needs_m2_rewrite = true` (và điền bản sửa trung thực trong `beats_patched` với `was_auto_patched=true`).\n"
-            "3. KIỂM ĐỊNH ĐỘ SÂU HIGHLIGHT & TÔN TRỌNG 6 FORMAT UPGRADE-1 (`SHALLOW_SKU_HIGHLIGHTS`): Đối chiếu kịch bản với các `Ưu điểm thật` và `Thông số thật` của Quán quân trong M1. Lưu ý: Với format `FAST_25S_MICRO_LOOP`, độ dài chủ đích ngắn gọn dồn dập (80–120 từ, ~25 giây) nên KHÔNG đánh lỗi vì ngắn miễn là súc tích, đúng thông số cốt lõi và có nhược điểm thật. Với 5 format còn lại (`REVERSE_CAVEAT_FIRST`, `HYPE_VS_REALITY_TEST`, `SPEC_TRAP_AND_HIDDEN_COST`, `ANTI_DUST_DRAWER_TEST`, `HABIT_DIAGNOSIS_STORY`), nếu viết hời hợt bỏ sót điểm sáng quan trọng hoặc đọc thông số khô khan như tờ rơi thì gắn `SHALLOW_SKU_HIGHLIGHTS` (`severity=\"NEEDS_M2_REWRITE\"`), đặt `needs_m2_rewrite = true`.\n"
+            "2. KIỂM TRA NHƯỢC ĐIỂM THẬT & SỰ CÔNG TÂM (`MISSING_HONEST_CAVEAT`): Kịch bản BẮT BUỘC phải nêu rõ đúng nhược điểm/lưu ý thực tế từ M1 ở Beat 4 `HONEST_CAVEAT` (hoặc mở màn ở Beat 1 rồi nhắc lại ở Beat 4 với `REVERSE_CAVEAT_FIRST`) bằng văn nói đời thường tự nhiên (CẤM cụm cứng nhắc 'Điểm trừ thực tế là...'). "
+            "Nếu M2 che giấu nhược điểm hoặc khen hoàn hảo một chiều, BẮT BUỘC gắn `MISSING_HONEST_CAVEAT` (`severity=\"NEEDS_M2_REWRITE\"`), chấm `honest_caveat_score <= 10.0`, đặt `needs_m2_rewrite = true`.\n"
+            "3. KIỂM ĐỊNH CÁ TÍNH ĐA PHONG CÁCH & ĐỘ ĐANH GỌN REELS (`SHALLOW_SKU_HIGHLIGHTS`): Chuẩn thời lượng mới của kênh là **Reels đanh gọn 80–125 từ (~22–32 giây)** cho cả 6 phong cách (`HABIT_DIAGNOSIS_STORY`, `ANTI_DUST_DRAWER_TEST`, `FAST_25S_MICRO_LOOP`, `HYPE_VS_REALITY_TEST`, `SPEC_TRAP_AND_HIDDEN_COST`, `REVERSE_CAVEAT_FIRST`) -> TUYỆT ĐỐI KHÔNG bắt kịch bản phải dài 140+ từ! Chỉ gắn `SHALLOW_SKU_HIGHLIGHTS` (`needs_m2_rewrite = true`) khi kịch bản bỏ quên tên hãng/model, bỏ sót ưu điểm cốt lõi của M1, hoặc viết văn mẫu rập khuôn '1 màu' (như mở bài bằng 'Khoan vội mua...').\n"
             "4. KIỂM ĐỊNH HOOK MỞ BÀI & LỜI DẪN CHUYỂN Ý (`WEAK_HOOK_OR_TRANSITION`): Mở bài (Beat 1) phải chạm trúng tình huống thực tế cuốn hút; đầu các Beat 2, 3, 4, 5 phải có lời dẫn nối mạch mượt mà; câu văn không được cụt ý hay rời rạc. Nếu mở bài nhạt hoặc thiếu lời dẫn chuyển ý, gắn `WEAK_HOOK_OR_TRANSITION` (`severity=\"NEEDS_M2_REWRITE\"`), chấm `natural_tone_and_logic_score <= 15.0` và đặt `needs_m2_rewrite = true`.\n"
             "5. CHỐNG GƯỢNG ÉP COMBO (`FORCED_COMBO_LOGIC`): Nếu hai SKU cùng công năng khác cỡ mà ép mua cả hai thay vì so sánh chọn 1, gắn `FORCED_COMBO_LOGIC` (`severity=\"NEEDS_M2_REWRITE\"`).\n"
             "6. NGƯỠNG ĐẬU KHẮT KHE (`>= 82.0/100` & `needs_m2_rewrite = false`): Chỉ khi kịch bản đã thực sự cuốn hút, đầy đủ highlight của SKU, lời dẫn mượt mà, đúng sự thật 100% và có nhược điểm công tâm mới được đặt `needs_m2_rewrite = false` và tổng điểm `>= 82.0`. Nếu `needs_m2_rewrite = true`, BẮT BUỘC viết `rewrite_instructions_for_m2_vi` thật chi tiết (chỉ rõ từng beat cần sửa gì để M2 viết lại không lặp lại lỗi cũ).\n"

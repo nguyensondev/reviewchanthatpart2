@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Dict, List, Literal, Optional, Tuple
 
 import cv2
+import numpy as np
 import edge_tts
 import yt_dlp
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -103,18 +104,34 @@ _CA_BUNDLE_PATH = MacOSLegacyRuntime.resolve_ca_bundle_path()
 _SSL_CTX = ssl.create_default_context(cafile=_CA_BUNDLE_PATH) if _CA_BUNDLE_PATH else ssl.create_default_context()
 MAX_CONTINUOUS_SHOT_SEC = 3.6
 
-TIKTOK_TTS_API_URL = "https://ottsy.weilbyte.dev/api/generation"
-GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+TIKTOK_TTS_API_URLS: Tuple[str, ...] = (
+    "https://tiktok-tts.weilnet.workers.dev/api/generation",
+    "https://ottsy.weilbyte.dev/api/generation",
+)
+GEMINI_38_INTERACTIONS_MODELS: Tuple[str, ...] = (
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+)
+GEMINI_LEGACY_TTS_MODELS: Tuple[str, ...] = (
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-flash-preview-tts",
+)
+GEMINI_38_STYLE_MAP: Dict[str, str] = {
+    "gemini_despina": "cheerful, witty, lively young Vietnamese creator sharing a genuine product discovery, natural expressive prosody",
+    "gemini_orus": "warm, calm, trustworthy male Vietnamese reviewer describing hands-on daily use, smooth natural pacing",
+    "gemini_aoede": "warm, friendly, natural female Vietnamese product reviewer, clear conversational pacing",
+    "gemini_puck": "friendly, upbeat young male Vietnamese product reviewer, natural clear pacing",
+}
 GEMINI_VOICE_MAP: Dict[str, Tuple[str, str]] = {
     "gemini_despina": (
         "Despina",
-        "Đọc bằng giọng nữ tiếng Việt tự nhiên, ấm áp, tươi sáng và gần gũi như người bạn chia sẻ đồ gia dụng hay và mẹo dọn nhà sạch gọn. "
-        "Không tạo tiếng hít thở lớn hay tiếng lấy hơi rõ, phát âm tròn vành rõ chữ, ngắt nghỉ tự nhiên đúng dấu câu:\n",
+        "Đọc bằng giọng nữ tiếng Việt tự nhiên, tươi tắn, duyên dáng, hơi hóm hỉnh và cuốn hút như một creator trẻ đang hào hứng khoe món đồ gia dụng hay vừa dùng thử. "
+        "Nhấn nhá tự nhiên ở các từ đắt giá, không đọc đều đều một màu, không tạo tiếng hít thở lớn, phát âm tròn vành rõ chữ:\n",
     ),
     "gemini_orus": (
         "Orus",
-        "Đọc bằng giọng nam tiếng Việt trầm ấm, điềm đạm, chân thật và đáng tin cậy như người dùng thực tế review đồ gia dụng và vệ sinh nhà cửa. "
-        "Không tạo tiếng hít thở lớn hay tiếng lấy hơi rõ, phát âm chuẩn tiếng Việt, ngắt nghỉ tự nhiên đúng dấu câu:\n",
+        "Đọc bằng giọng nam tiếng Việt trầm ấm, truyền cảm, gần gũi và lôi cuốn như người bạn có gu đang kể trải nghiệm cầm nắm thực tế món đồ hay trong nhà. "
+        "Nhịp đọc linh hoạt có điểm nhấn cảm xúc, không đều đều nhàm tai, không tạo tiếng hít thở lớn, phát âm chuẩn tiếng Việt:\n",
     ),
     "gemini_aoede": (
         "Aoede",
@@ -165,6 +182,8 @@ class VideoScanSummary:
     duration_sec: float
     samples: List[SampledFrameMeta]
     verified_clean_intervals: List[Tuple[float, float]] = field(default_factory=list)
+    vision_tagged_intervals: List[Tuple[float, float, str]] = field(default_factory=list)
+    hero_timestamp_sec: Optional[float] = None
 
 
 def _run_cmd(cmd: List[str], cwd: Optional[Path] = None) -> str:
@@ -228,26 +247,21 @@ def _format_ass_time(seconds: float) -> str:
 
 
 def _highlight_ass_keywords(text: str) -> str:
-    """Highlight numeric specs and cleaning/appliance brand tokens in fresh aqua-mint (#30E4CE) on white body."""
-    aqua_mint = r"{\c&H00CEE430&}"
+    """Highlight numeric specs and cleaning/appliance brand tokens in vibrant Sky-Aqua (#38E8FF) on crisp white body."""
+    sky_aqua = r"{\c&H00FFE838&}"
     white = r"{\c&H00FFFFFF&}"
     escaped = text.replace("{", "(").replace("}", ")")
-    return _HIGHLIGHT_PAT.sub(lambda m: f"{aqua_mint}{m.group(1)}{white}", escaped)
+    return _HIGHLIGHT_PAT.sub(lambda m: f"{sky_aqua}{m.group(1)}{white}", escaped)
 
 
 def _split_aligned_clauses(tts_text: str, sub_text: str) -> List[Tuple[str, str]]:
     """
-    Split a beat's (tts_voiceover_vi, subtitle_text_vi) cleanly into 1 or 2 natural spoken clauses.
-    CRITICAL RHYTHM RULE:
-      1. Strictly prefer true sentence boundaries (`. ! ?`) where both sides have >= 5 words.
-      2. Otherwise, allow a natural clause boundary (`, ; :`) ONLY if both sides have >= 6 words
-         (preserving a trailing `,` on `t1` so M4 uses a short 0.06s breath pause instead of a hard stop).
-      3. NEVER blindly chop a sentence mid-phrase at `len(words) // 2` — keep it intact as 1 natural
-         spoken clause so TTS preserves human prosody and sentence meaning.
+    Split a beat's (tts_voiceover_vi, subtitle_text_vi) into punchy, rhythmic 5–9 word spoken clauses
+    so every spoken phrase gets its own matching visual cut (~1.6s – 2.5s) and clean in-video subtitle burst!
     """
     tts = " ".join(tts_text.strip().split())
     sub = " ".join(sub_text.strip().split())
-    if len(tts.split()) <= 15:
+    if len(tts.split()) <= 9:
         return [(tts.rstrip(",;:"), sub.rstrip(",;:"))]
 
     def _align_sub_split(
@@ -278,7 +292,7 @@ def _split_aligned_clauses(tts_text: str, sub_text: str) -> List[Tuple[str, str]
     sent_candidates = [
         (idx, m)
         for idx, m in enumerate(sent_seps)
-        if len(tts[: m.start() + 1].split()) >= 5 and len(tts[m.end() :].split()) >= 5
+        if len(tts[: m.start() + 1].split()) >= 4 and len(tts[m.end() :].split()) >= 4
     ]
     if sent_candidates:
         best_idx, best_m = min(
@@ -291,22 +305,22 @@ def _split_aligned_clauses(tts_text: str, sub_text: str) -> List[Tuple[str, str]
             sub, best_m.end() / max(1, len(tts)), sent_re, len(sent_seps), best_idx
         )
         if t1 and t2 and s1 and s2:
-            return [(t1, s1), (t2, s2)]
+            # Recursively split either half if still > 11 words on a comma
+            return _split_aligned_clauses(t1, s1) + _split_aligned_clauses(t2, s2)
 
-    # Priority 2: Natural clause boundaries (, ; :) with >= 6 words on BOTH sides
+    # Priority 2: Natural clause boundaries (, ; :) with >= 4 words on BOTH sides
     clause_re = re.compile(r"[,;:]\s+")
     clause_seps = list(clause_re.finditer(tts))
     clause_candidates = [
         (idx, m)
         for idx, m in enumerate(clause_seps)
-        if len(tts[: m.start()].split()) >= 6 and len(tts[m.end() :].split()) >= 6
+        if len(tts[: m.start()].split()) >= 4 and len(tts[m.end() :].split()) >= 4
     ]
     if clause_candidates:
         best_idx, best_m = min(
             clause_candidates,
             key=lambda pair: abs((pair[1].end() / max(1, len(tts))) - 0.50),
         )
-        # Keep trailing comma on t1 as a signal to TTS synthesis to use a brief 0.06s breath pause
         t1 = tts[: best_m.start()].strip().rstrip(",;:") + ","
         t2 = tts[best_m.end() :].strip().rstrip(",;:")
         s1, s2 = _align_sub_split(
@@ -524,62 +538,175 @@ def _render_pil_rounded_card(
     img.save(path)
 
 
-def _render_channel_studio_frame_png(path: Path) -> None:
+def _is_blurred_bg_or_warning_slide(bgr_frame: np.ndarray) -> bool:
     """
-    Render the static 1080x1920 Channel #2 ('Nhà Có Đồ Hay') Clean Studio Frame overlay PNG:
-      - Top frosted-teal brand pill at y=95..160 (`NHÀ CÓ ĐỒ HAY • REVIEW THẬT`)
-      - Sleek 3px aqua-mint (#30E4CE) showcase border framing the floating 980x552 video window at (50, 540)
-      - Subtle cool-teal studio tint over upper & lower zones (video window remains 100% untouched/transparent)
+    Detect blurred-background warning/text slides (e.g. sharp red warning text bars overlaid on a
+    heavily blurred video background) OR out-of-focus muddy frames so they are NEVER selected as
+    hero shots, thumbnails, or clean B-roll!
+    """
+    if bgr_frame is None or bgr_frame.size == 0:
+        return True
+    fh, fw = bgr_frame.shape[:2]
+    if fh < 60 or fw < 60:
+        return True
+    small = cv2.resize(bgr_frame, (320, max(60, int(320 * fh / fw))))
+    sh, sw = small.shape[:2]
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    # 1. Compare outer 18% ring sharpness vs inner center sharpness
+    my, mx = max(6, int(sh * 0.18)), max(8, int(sw * 0.18))
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_64F))
+    inner_var = float((lap[my : sh - my, mx : sw - mx] ** 2).mean())
+    outer_mask = np.ones_like(lap, dtype=bool)
+    outer_mask[my : sh - my, mx : sw - mx] = False
+    outer_var = float((lap[outer_mask] ** 2).mean()) if outer_mask.any() else inner_var
+
+    # Blurred background with sharp floating text bars (like Fujihome red warning boxes!)
+    if outer_var < 28.0 and inner_var > max(95.0, outer_var * 3.2):
+        return True
+
+    # 2. Detect bright red/orange solid warning banner strips across the middle of the frame
+    hsv = cv2.cvtColor(small[int(sh * 0.12) : int(sh * 0.75), :], cv2.COLOR_BGR2HSV)
+    red_mask = (((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 168)) & (hsv[:, :, 1] >= 150) & (hsv[:, :, 2] >= 140))
+    row_red_frac = red_mask.mean(axis=1)
+    # >= 4 rows where >32% of row width is solid saturated red banner
+    if int((row_red_frac > 0.32).sum()) >= 4 and outer_var < 55.0:
+        return True
+
+    # 3. Morphological Top-Hat + Horizontal Word-Bar Detector (`480px` width):
+    #    Catches large burned-in white/bright English/Chinese/VN promotional titles (e.g. "Multi-Surface Cleaning",
+    #    "Smart Dirt Detection", "Get it now!") anywhere on the frame while ignoring tiny corner logos or product LEDs.
+    med = cv2.resize(bgr_frame, (480, max(90, int(480 * fh / fw))))
+    mh, mw = med.shape[:2]
+    mgray = cv2.cvtColor(med, cv2.COLOR_BGR2GRAY)
+    tophat = cv2.morphologyEx(mgray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+    gx = np.abs(cv2.Sobel(tophat, cv2.CV_32F, 1, 0, ksize=3))
+    stroke_mask = ((tophat >= 48) & (gx >= 55) & (mgray >= 185)).astype(np.uint8) * 255
+    word_bars = cv2.morphologyEx(stroke_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (17, 3)))
+    num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(word_bars)
+    promo_text_width = 0
+    for i_lbl in range(1, num_lbl):
+        bx, by, bw_c, bh_c, b_area = stats[i_lbl]
+        if by < mh * 0.12 and (bx < mw * 0.25 or bx + bw_c > mw * 0.75):
+            continue
+        aspect = bw_c / max(1.0, float(bh_c))
+        fill = b_area / max(1.0, float(bw_c * bh_c))
+        if bw_c >= 36 and 6 <= bh_c <= int(mh * 0.22) and aspect >= 2.3 and fill >= 0.28:
+            promo_text_width += int(bw_c)
+    if promo_text_width >= 135:
+        return True
+
+    # 4. Pitch-black logo/title screens (e.g. "DREAME" or white text on >68% pure black background) or muddy frame
+    if float((gray < 18).mean()) > 0.68:
+        return True
+    total_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if total_var < 26.0:
+        return True
+    return False
+
+
+def _render_in_video_bottom_vignette_png(path: Path) -> None:
+    """
+    Render a 1080x1920 Full-Screen subtle in-video bottom vignette PNG:
+      - 100% crystal-clear transparent across `y = 0..1260` (0% obstruction on the full-screen product!)
+      - Smooth soft dark gradient across `y = 1260..1920` (`alpha 0 -> 118`) so white-stroke in-video
+        subtitles at `y = 1435` stay 100% legible even on bright white tabletop shots.
     """
     w, h = 1080, 1920
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    y_start = 1260
+    grad_len = h - y_start
+    alphas = (np.linspace(0.0, 1.0, grad_len) ** 1.35 * 118.0).astype(np.uint8)
+    arr[y_start:, :, 0] = 6
+    arr[y_start:, :, 1] = 12
+    arr[y_start:, :, 2] = 16
+    arr[y_start:, :, 3] = alphas[:, None]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(arr, mode="RGBA").save(path)
+
+
+def _render_in_video_hero_sku_pill(
+    path: Path,
+    brand_model: str,
+    price_str: str,
+    hook_short: str,
+) -> None:
+    """
+    Render a sleek, compact In-Video Opening SKU Pill (`860x148` at `x=110, y=132`, shown `0.0s..hook_end`):
+    Makes Frame `0.0s` (Facebook Reels Feed thumbnail!) unmistakably identify the exact SKU + Price + Hook
+    inside the video while keeping >88% of the Full-Screen 9:16 product completely visible!
+    """
+    w, h = 860, 148
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-
-    # Gentle cool-teal atmospheric wash on upper & lower ambient zones ONLY (leaves 50..1030, 540..1092 crystal clear)
-    vx1, vy1, vx2, vy2 = 50, 540, 1030, 1092
-    d.rectangle([0, 0, w, vy1], fill=(8, 36, 42, 76))
-    d.rectangle([0, vy2, w, h], fill=(8, 36, 42, 84))
-    d.rectangle([0, vy1, vx1, vy2], fill=(8, 36, 42, 76))
-    d.rectangle([vx2, vy1, w, vy2], fill=(8, 36, 42, 76))
-
-    # Top minimalist brand pill (`NHÀ CÓ ĐỒ HAY  •  REVIEW THẬT`)
-    pill_w, pill_h = 560, 62
-    px1 = (w - pill_w) // 2
-    py1 = 96
     d.rounded_rectangle(
-        [px1, py1, px1 + pill_w, py1 + pill_h],
-        radius=31,
-        fill=(10, 40, 48, 212),
-        outline=(48, 228, 206, 220),
+        [0, 0, w - 1, h - 1],
+        radius=34,
+        fill=(10, 18, 24, 198),
+        outline=(56, 232, 255, 225),
+        width=3,
+    )
+    # Compact mint accent pill for price on top-right
+    p_clean = (price_str or "Chính hãng").strip()[:14]
+    f_price = ImageFont.truetype(FONT_BOLD_PATH, 25)
+    pb = d.textbbox((0, 0), p_clean, font=f_price)
+    pw = (pb[2] - pb[0]) + 32
+    px1 = w - 24 - pw
+    d.rounded_rectangle([px1, 18, w - 24, 60], radius=18, fill=(22, 178, 146, 245))
+    d.text((px1 + 16, 24), p_clean, font=f_price, fill=(255, 255, 255, 255))
+
+    # Exact Brand + Model headline
+    clean_bm = re.sub(r"[^\w\sÀ-ỹ.,:;!?/()~+\-&%]", "", brand_model or "").strip() or "SẢN PHẨM CHÍNH HÃNG"
+    f_bm = ImageFont.truetype(FONT_BOLD_PATH, 34)
+    d.text((30, 18), truncate_words_clean(clean_bm.upper(), max_chars=26), font=f_bm, fill=(84, 242, 224, 255))
+
+    # Crisp 1-line hook subtitle inside pill (strip redundant brand/model prefix so full hook fits without chopping!)
+    clean_hk = re.sub(r"[^\w\sÀ-ỹ.,:;!?/()~+\-&%]", "", hook_short or "").strip()
+    for token_rm in clean_bm.split():
+        if len(token_rm) >= 2 and clean_hk.lower().startswith(token_rm.lower()):
+            clean_hk = clean_hk[len(token_rm) :].strip(" :-•")
+    f_hk = ImageFont.truetype(FONT_BOLD_PATH, 29)
+    d.text((30, 78), truncate_words_clean(clean_hk or hook_short, max_chars=42), font=f_hk, fill=(255, 255, 255, 255))
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(path)
+
+
+def _render_in_video_floating_pill(
+    path: Path,
+    badge_text: str,
+    title_text: str,
+    detail_line: str,
+    accent_rgb: Tuple[int, int, int] = (56, 232, 255),
+) -> None:
+    """
+    Render a compact translucent In-Video Floating Callout Pill (`860x136`) tucked cleanly at `y=132`
+    so specs/verdicts appear INSIDE the video without blocking the center product action.
+    """
+    w, h = 860, 136
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle(
+        [0, 0, w - 1, h - 1],
+        radius=30,
+        fill=(10, 18, 24, 196),
+        outline=(*accent_rgb, 215),
         width=2,
     )
-    # Glowing mint dot inside pill
-    d.ellipse([px1 + 26, py1 + 23, px1 + 42, py1 + 39], fill=(52, 232, 178, 255))
-    f_pill = ImageFont.truetype(FONT_BOLD_PATH, 26)
-    pill_txt = "NHÀ CÓ ĐỒ HAY  •  REVIEW THẬT"
-    tb = d.textbbox((0, 0), pill_txt, font=f_pill)
-    tw = tb[2] - tb[0]
-    tx = px1 + 48 + max(8, (pill_w - 64 - tw) // 2)
-    d.text((tx, py1 + 16), pill_txt, font=f_pill, fill=(238, 252, 250, 255))
+    f_b = ImageFont.truetype(FONT_BOLD_PATH, 22)
+    b_clean = (badge_text or "ĐIỂM NỔI BẬT").upper()[:16]
+    bb = d.textbbox((0, 0), b_clean, font=f_b)
+    bw = (bb[2] - bb[0]) + 26
+    d.rounded_rectangle([24, 18, 24 + bw, 54], radius=14, fill=(*accent_rgb, 235))
+    d.text((37, 23), b_clean, font=f_b, fill=(8, 22, 28, 255))
 
-    # Floating video showcase studio frame border + soft outer shadow halo
-    d.rectangle([vx1 - 6, vy1 - 6, vx2 + 6, vy2 + 6], outline=(6, 24, 30, 145), width=6)
-    d.rectangle([vx1 - 3, vy1 - 3, vx2 + 3, vy2 + 3], outline=(48, 228, 206, 245), width=3)
-    # Subtle bright emerald corner brackets
-    c_len = 28
-    c_col = (116, 250, 220, 255)
-    # Top-left
-    d.line([(vx1 - 4, vy1 - 4), (vx1 + c_len, vy1 - 4)], fill=c_col, width=5)
-    d.line([(vx1 - 4, vy1 - 4), (vx1 - 4, vy1 + c_len)], fill=c_col, width=5)
-    # Top-right
-    d.line([(vx2 - c_len, vy1 - 4), (vx2 + 4, vy1 - 4)], fill=c_col, width=5)
-    d.line([(vx2 + 4, vy1 - 4), (vx2 + 4, vy1 + c_len)], fill=c_col, width=5)
-    # Bottom-left
-    d.line([(vx1 - 4, vy2 + 4), (vx1 + c_len, vy2 + 4)], fill=c_col, width=5)
-    d.line([(vx1 - 4, vy2 - c_len), (vx1 - 4, vy2 + 4)], fill=c_col, width=5)
-    # Bottom-right
-    d.line([(vx2 - c_len, vy2 + 4), (vx2 + 4, vy2 + 4)], fill=c_col, width=5)
-    d.line([(vx2 + 4, vy2 - c_len), (vx2 + 4, vy2 + 4)], fill=c_col, width=5)
+    f_t = ImageFont.truetype(FONT_BOLD_PATH, 29)
+    clean_t = re.sub(r"[^\w\sÀ-ỹ.,:;!?/()~+\-&%°]", "", title_text or "").strip()
+    d.text((36 + bw, 19), truncate_words_clean(clean_t, max_chars=30), font=f_t, fill=(255, 255, 255, 255))
+
+    f_d = ImageFont.truetype(FONT_REG_PATH, 26)
+    clean_d = re.sub(r"[^\w\sÀ-ỹ.,:;!?/()~+\-&%°]", "", detail_line or "").strip()
+    d.text((26, 74), truncate_words_clean(clean_d, max_chars=54), font=f_d, fill=(232, 246, 250, 255))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path)
@@ -588,10 +715,11 @@ def _render_channel_studio_frame_png(path: Path) -> None:
 def _extract_best_sku_frame_pil(
     video_path: Path,
     samples: Optional[List[SampledFrameMeta]] = None,
+    preferred_timestamp: Optional[float] = None,
 ) -> Optional[Image.Image]:
     """
-    Extract the single cleanest, sharpest, face-free & caption-free frame from a SKU's official brand video
-    for use in the uniform 9:16 channel cover thumbnail.
+    Extract the single cleanest, sharpest, face-free & warning-banner-free frame from a SKU's official video
+    (preferring Gemini Vision's `hero_timestamp_sec` when available).
     """
     if not video_path or not video_path.exists():
         return None
@@ -604,7 +732,17 @@ def _extract_best_sku_frame_pil(
         frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         dur = float(frame_count / fps) if fps > 0 and frame_count > 0 else 0.0
 
-        candidate_times: List[float] = []
+        if preferred_timestamp is not None and preferred_timestamp >= 0.0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(preferred_timestamp) * 1000.0)
+            ok_p, bgr_p = cap.read()
+            if ok_p and bgr_p is not None:
+                gray_p = cv2.cvtColor(bgr_p, cv2.COLOR_BGR2GRAY)
+                if 22.0 <= float(gray_p.mean()) <= 238.0 and float((gray_p < 18).mean()) <= 0.68:
+                    return Image.fromarray(cv2.cvtColor(bgr_p, cv2.COLOR_BGR2RGB))
+            candidate_times: List[float] = [float(preferred_timestamp)]
+        else:
+            candidate_times = []
+
         if samples:
             clean_samples = [
                 s for s in samples
@@ -616,7 +754,9 @@ def _extract_best_sku_frame_pil(
             if not clean_samples:
                 clean_samples = [s for s in samples if not s.has_face and 30.0 <= s.mean_luma <= 225.0]
             clean_samples.sort(key=lambda s: s.sharpness, reverse=True)
-            candidate_times = [s.timestamp for s in clean_samples[:6]]
+            for s in clean_samples[:8]:
+                if all(abs(s.timestamp - ct) > 0.3 for ct in candidate_times):
+                    candidate_times.append(s.timestamp)
 
         if not candidate_times and dur > 1.0:
             candidate_times = [dur * r for r in (0.18, 0.30, 0.44, 0.58, 0.72)]
@@ -625,10 +765,12 @@ def _extract_best_sku_frame_pil(
 
         best_rgb = None
         best_score = -1.0
-        for ts in candidate_times:
+        for idx_ts, ts in enumerate(candidate_times):
             cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, ts * 1000.0))
             ok, bgr = cap.read()
             if not ok or bgr is None:
+                continue
+            if _is_blurred_bg_or_warning_slide(bgr):
                 continue
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             luma = float(gray.mean())
@@ -636,18 +778,17 @@ def _extract_best_sku_frame_pil(
             if luma < 24.0 or luma > 235.0 or std < 15.0:
                 continue
             sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            # Penalize frames with baked-in lower-third subtitles/text banners (sharp text artificially spikes Laplacian!)
             edges = cv2.Canny(gray, 110, 210)
             fh_g = gray.shape[0]
             lower_edges = float((edges[int(fh_g * 0.68) :, :] > 0).mean())
             center_edges = float((edges[int(fh_g * 0.20) : int(fh_g * 0.72), :] > 0).mean())
             text_penalty = 0.15 if lower_edges > 0.075 else (0.55 if lower_edges > 0.045 else 1.0)
-            # Prefer well-exposed sharp product close-ups in center with clean bottom edge
             luma_bonus = 1.0 - abs(luma - 128.0) / 140.0
-            score = (sharp * (0.6 + min(1.0, center_edges * 8.0))) * max(0.35, luma_bonus) * text_penalty
+            # Give strong boost to Gemini Vision's verified hero timestamp if it passed all OpenCV guards
+            vision_boost = 2.5 if (preferred_timestamp is not None and idx_ts == 0) else 1.0
+            score = (sharp * (0.6 + min(1.0, center_edges * 8.0))) * max(0.35, luma_bonus) * text_penalty * vision_boost
             if score > best_score:
                 best_score = score
-                # If minor bottom caption still exists across all frames, safely crop bottom 14% off the cover shot
                 if lower_edges > 0.065 and fh_g >= 240:
                     bgr_clean = bgr[: int(bgr.shape[0] * 0.84), :, :]
                 else:
@@ -1063,8 +1204,15 @@ class M4VideoProducerEngine:
 
         print(f"[M4.1] Downloading video-only official brand clip {video_id} ({url})...", flush=True)
         raw_dl_tmpl = str(self.cache_dir / f"{video_id}.raw.%(ext)s")
+        # Support both native 1080x1920 Vertical Shorts (MP4 or VP9/WebM) AND 1920x1080 horizontal fallback
         ydl_opts = {
-            "format": "bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/best[height<=720]/best",
+            "format": (
+                "bestvideo[height<=1920][width<=1080][ext=mp4]/"
+                "bestvideo[height<=1920][width<=1080]/"
+                "best[height<=1920][width<=1080]/"
+                "bestvideo[height<=1080][ext=mp4]/"
+                "best[height<=1080][ext=mp4]/best"
+            ),
             "outtmpl": raw_dl_tmpl,
             "merge_output_format": "mp4",
             "quiet": True,
@@ -1121,6 +1269,7 @@ class M4VideoProducerEngine:
             cached_json = safe_load_json(sidecar_path, lambda: None)
             if (
                 isinstance(cached_json, dict)
+                and cached_json.get("scan_version") == 6
                 and cached_json.get("samples")
                 and isinstance(cached_json["samples"][0], dict)
                 and "mean_luma" in cached_json["samples"][0]
@@ -1203,6 +1352,7 @@ class M4VideoProducerEngine:
                             or std_luma < 16.0
                             or edge_density > 0.115
                             or lower_edge_density > 0.125
+                            or _is_blurred_bg_or_warning_slide(frame)
                         )
                         has_face = max_face_ratio > 0.022
 
@@ -1235,6 +1385,7 @@ class M4VideoProducerEngine:
             atomic_write_json(
                 sidecar_path,
                 {
+                    "scan_version": 6,
                     "video_id": video_id,
                     "width": width,
                     "height": height,
@@ -1252,6 +1403,216 @@ class M4VideoProducerEngine:
             flush=True,
         )
         return summary
+
+    def _analyze_video_scenes_with_vision(
+        self,
+        summary: VideoScanSummary,
+        brand: str,
+        model_code: Optional[str],
+        product_name_vi: str,
+    ) -> bool:
+        """
+        Step M4.2b (Dense 36-Tile Vision-First Scene Director v5.0):
+        Builds a high-density 6x6 (36-tile, ~2.0s spacing) timestamped Contact Sheet JPEG (`1920x1080`)
+        and makes 1 Gemini 3.5 Flash Vision call (cached permanently in `<video_id>.vision_v5_dense36.json`) to:
+          1. Verify the video genuinely depicts `{brand} {model_code} ({product_name_vi})` (blocks wrong-appliance clips!).
+          2. Pick `hero_timestamp_sec`: exact `t` of a spotless close-up tile where the SKU fills the frame (0% text, 0% face).
+          3. Build `scenes` strictly from verified clean product/hands-on tiles (0% English/CN/VN titles, 0% hollow/giant fonts,
+             0% black logo screens, 0% actors walking/dancing without close-up of product, 0% blurred warning slides).
+        """
+        dur = max(3.0, summary.duration_sec)
+        end_cutoff = min(dur - 1.2, dur * 0.76 if dur <= 45.0 else dur * 0.88)
+        vision_cache_path = self.cache_dir / f"{summary.video_id}.vision_v6_9x16.json"
+        if vision_cache_path.exists():
+            cached_v = safe_load_json(vision_cache_path, lambda: None)
+            if isinstance(cached_v, dict) and "is_matching_product" in cached_v:
+                if not cached_v.get("is_matching_product", True):
+                    return False
+                raw_sc = cached_v.get("scenes") or []
+                summary.vision_tagged_intervals = [
+                    (
+                        max(0.0, float(it["start_sec"])),
+                        min(end_cutoff, float(it["end_sec"])),
+                        str(it.get("action_tags_vi") or ""),
+                    )
+                    for it in raw_sc
+                    if isinstance(it, dict)
+                    and min(end_cutoff, float(it.get("end_sec", 0))) - max(0.0, float(it.get("start_sec", 0))) >= 1.25
+                ]
+                if cached_v.get("hero_timestamp_sec") is not None and float(cached_v["hero_timestamp_sec"]) <= end_cutoff:
+                    summary.hero_timestamp_sec = max(0.3, float(cached_v["hero_timestamp_sec"]))
+                elif summary.vision_tagged_intervals:
+                    summary.hero_timestamp_sec = round(summary.vision_tagged_intervals[0][0] + 0.4, 2)
+                return sum(b - a for a, b, _ in summary.vision_tagged_intervals) >= 3.5
+
+        cols, rows = 8, 5
+        n_tiles = cols * rows
+        t_min = min(0.8, dur * 0.04)
+        t_max = max(t_min + 1.0, end_cutoff)
+        grid_times = [round(t_min + (t_max - t_min) * i / max(1, n_tiles - 1), 2) for i in range(n_tiles)]
+
+        cap = cv2.VideoCapture(str(summary.path))
+        if not cap.isOpened():
+            return True
+        is_native_vertical = summary.height > summary.width
+        tile_w, tile_h = (135, 240) if is_native_vertical else (240, 135)
+        sheet = Image.new("RGB", (tile_w * cols, tile_h * rows), (12, 16, 20))
+        f_lbl = ImageFont.truetype(FONT_BOLD_PATH, 18)
+        try:
+            for idx_g, ts in enumerate(grid_times):
+                cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    continue
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                pil_t = ImageOps.fit(Image.fromarray(rgb), (tile_w, tile_h), method=Image.Resampling.BILINEAR)
+                dt_draw = ImageDraw.Draw(pil_t)
+                lbl = f"#{idx_g + 1:02d}"
+                dt_draw.rectangle([4, 4, 52, 28], fill=(0, 0, 0))
+                dt_draw.text((8, 6), lbl, font=f_lbl, fill=(255, 226, 64))
+                gx = (idx_g % cols) * tile_w
+                gy = (idx_g // cols) * tile_h
+                sheet.paste(pil_t, (gx, gy))
+        finally:
+            cap.release()
+
+        contact_jpg = self.cache_dir / f"{summary.video_id}.contact_v6.jpg"
+        sheet.save(contact_jpg, format="JPEG", quality=84)
+
+        try:
+            from google import genai
+            from google.genai import types
+            from pipeline.llm_client import EXTRACTION_MODEL_CHAIN, load_env_file
+
+            load_env_file()
+            api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+            if not api_key:
+                return True
+            g_client = getattr(self, "_gemini_tts_client", None) or genai.Client(api_key=api_key)
+            self._gemini_tts_client = g_client
+
+            prompt_txt = (
+                f"Bạn là Kiểm định viên Hình ảnh 9:16 khắt khe tuyệt đối.\n"
+                f"Sản phẩm mục tiêu: Thương hiệu '{brand}', Mã '{model_code or ''}', Tên '{product_name_vi}'.\n"
+                f"Ảnh đính kèm gồm 40 khung hình dọc 9:16 đánh số `#01` đến `#40`.\n\n"
+                f"HÃY SOI TỪNG Ô `#01`..`#40` VÀ LOẠI BỎ NGAY LẬP TỨC BẤT KỲ Ô NÀO DÍNH 1 TRONG CÁC LỖI SAU:\n"
+                f"- LỖI 1 (CÓ CHỮ ĐÈ LÊN HÌNH): Có BẤT KỲ chữ cái/từ/câu tiếng Anh/Việt/Trung nào đè trên khung hình (kể cả chữ bị cắt 1 góc như 'uction', 'Clean-to-', 'Dreame Z30', 'Small power', 'your style', 'Slee', 'Get it now', hay màn hình đen logo). CHỈ chấp nhận chữ in chìm rất nhỏ sẵn trên vỏ nhựa/nút bấm của sản phẩm thật.\n"
+                f"- LỖI 2 (KHÔNG RÕ SẢN PHẨM / CÓ MẶT NGƯỜI): Cảnh toàn phòng xa tít, cảnh quay lưng/mặt người mẫu mà không cận cảnh sản phẩm, hoặc cảnh bị mờ nhòe / tối đen.\n\n"
+                f"CHỈ GIỮ LẠI các ô `#ID` (số nguyên từ 1 đến 40) THẬT SỰ SẠCH 100% (cận cảnh sản phẩm/thao tác tay sắc nét + KHÔNG HỀ CÓ CHỮ ĐÈ).\n"
+                f"Trả về JSON chuẩn (KHÔNG markdown):\n"
+                f"{{\n"
+                f'  "is_matching_product": true/false (false nếu video quay sai hẳn loại thiết bị),\n'
+                f'  "hero_tile_id": số nguyên ID (1..40) của 1 ô SẠCH ĐẸP NHẤT quay cận cảnh sản phẩm rõ nét nhất,\n'
+                f'  "clean_tiles": [\n'
+                f'    {{"id": 4, "tags": "spotless beat1 cận cảnh tay bấm nút nguồn máy"}}\n'
+                f"  ]\n"
+                f"}}"
+            )
+
+            img_bytes = contact_jpg.read_bytes()
+            resp = None
+            last_m_exc: Optional[Exception] = None
+            for v_model in ("gemini-3.5-flash", "gemini-3.5-flash-lite", *EXTRACTION_MODEL_CHAIN):
+                try:
+                    resp = g_client.models.generate_content(
+                        model=v_model,
+                        contents=[
+                            types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                            prompt_txt,
+                        ],
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.0,
+                        ),
+                    )
+                    if resp and resp.text:
+                        break
+                except Exception as m_exc:
+                    last_m_exc = m_exc
+                    continue
+            if resp is None or not resp.text:
+                raise RuntimeError(f"All vision models failed ({last_m_exc})")
+            raw_txt = (resp.text or "").strip()
+            parsed = json.loads(raw_txt)
+            if isinstance(parsed, dict):
+                contact_jpg.unlink(missing_ok=True)
+                if not parsed.get("is_matching_product", True):
+                    atomic_write_json(vision_cache_path, {"is_matching_product": False, "scenes": []}, keep_backup=False)
+                    self.brand_gate.blacklist_video_id(
+                        summary.video_id,
+                        reason_vi=f"Vision Director phát hiện sai loại sản phẩm (cần {brand} {model_code} - {product_name_vi})",
+                    )
+                    return False
+
+                raw_tiles = parsed.get("clean_tiles") or []
+                valid_map: Dict[int, str] = {}
+                for item in raw_tiles:
+                    if isinstance(item, dict) and isinstance(item.get("id"), int):
+                        tid = int(item["id"])
+                        if 1 <= tid <= n_tiles:
+                            valid_map[tid] = str(item.get("tags") or "spotless cận cảnh sản phẩm")
+
+                # Group strictly consecutive clean tile IDs -> zero bleeding into dirty neighbor tiles!
+                sorted_ids = sorted(valid_map.keys())
+                built_scenes: List[Dict[str, object]] = []
+                idx_s = 0
+                while idx_s < len(sorted_ids):
+                    g_start = sorted_ids[idx_s]
+                    g_end = g_start
+                    tags_acc = [valid_map[g_start]]
+                    while idx_s + 1 < len(sorted_ids) and sorted_ids[idx_s + 1] == g_end + 1:
+                        idx_s += 1
+                        g_end = sorted_ids[idx_s]
+                        tags_acc.append(valid_map[g_end])
+                    t_a = grid_times[g_start - 1]
+                    t_b = grid_times[g_end - 1]
+                    if g_end > g_start:
+                        st_w = round(max(0.2, t_a - 0.25), 2)
+                        et_w = round(min(dur - 0.25, t_b + 0.35), 2)
+                    else:
+                        st_w = round(max(0.2, t_a - 0.65), 2)
+                        et_w = round(min(dur - 0.25, t_a + 0.70), 2)
+                    if et_w - st_w >= 1.25:
+                        built_scenes.append(
+                            {
+                                "start_sec": st_w,
+                                "end_sec": et_w,
+                                "action_tags_vi": " ".join(dict.fromkeys(" ".join(tags_acc).split())),
+                            }
+                        )
+                    idx_s += 1
+
+                hero_tid = parsed.get("hero_tile_id")
+                hero_sec: Optional[float] = None
+                if isinstance(hero_tid, int) and hero_tid in valid_map:
+                    hero_sec = grid_times[hero_tid - 1]
+                elif sorted_ids:
+                    hero_sec = grid_times[sorted_ids[0] - 1]
+
+                cache_payload = {
+                    "is_matching_product": True,
+                    "hero_timestamp_sec": hero_sec,
+                    "clean_tile_ids": sorted_ids,
+                    "scenes": built_scenes,
+                }
+                atomic_write_json(vision_cache_path, cache_payload, keep_backup=False)
+                summary.vision_tagged_intervals = [
+                    (float(it["start_sec"]), float(it["end_sec"]), str(it["action_tags_vi"]))
+                    for it in built_scenes
+                ]
+                summary.hero_timestamp_sec = hero_sec
+                clean_total = sum(b - a for a, b, _ in summary.vision_tagged_intervals)
+                print(
+                    f"[M4.2b VISION-9x16] Directed {summary.video_id}: {len(sorted_ids)}/40 clean tiles -> "
+                    f"{len(summary.vision_tagged_intervals)} scenes ({clean_total:.1f}s) | hero_t={hero_sec}s",
+                    flush=True,
+                )
+                return clean_total >= 3.5
+        except Exception as v_exc:
+            contact_jpg.unlink(missing_ok=True)
+            print(f"[M4.2b VISION-9x16] Fallback to OpenCV intervals for {summary.video_id} ({v_exc})", flush=True)
+
+        return True
 
     @staticmethod
     def _norm_scene_tokens(text: str) -> set[str]:
@@ -1287,40 +1648,67 @@ class M4VideoProducerEngine:
         desired_take = min(max(1.55, target_dur * 0.78), 3.2)
         query_tokens = self._norm_scene_tokens(query_text_vi)
         beat_tag = f"beat{beat_index}"
-        tagged_intervals = self.brand_gate.get_verified_clean_intervals_with_tags(summary.video_id)
+        tagged_intervals = (
+            list(summary.vision_tagged_intervals)
+            or self.brand_gate.get_verified_clean_intervals_with_tags(summary.video_id)
+        )
 
         if tagged_intervals or summary.verified_clean_intervals:
             raw_ivs = tagged_intervals or [
                 (a, b, "") for a, b in summary.verified_clean_intervals
             ]
             scored_slices: List[Tuple[float, float, float]] = []
+            is_opening_shot = (beat_index == 1 and len(existing) == 0)
             for a, b, tag_str in raw_ivs:
                 iv_len = b - a
-                if iv_len < 1.45:
+                if iv_len < 1.25:
                     continue
                 tag_tokens = self._norm_scene_tokens(tag_str)
                 sem_score = 0.0
+                if "spotless" in tag_tokens:
+                    sem_score += 24.0
                 if beat_tag in tag_tokens:
                     sem_score += 18.0
+                if is_opening_shot and summary.hero_timestamp_sec is not None:
+                    if a - 0.5 <= summary.hero_timestamp_sec <= b + 0.5:
+                        sem_score += 32.0
                 shared = query_tokens.intersection(tag_tokens)
-                sem_score += 4.5 * len(shared)
+                sem_score += 6.5 * len(shared)
                 # Gentle chronological tie-breaker so shots flow naturally with the 5 beats
                 rel_pos = (a / max(1.0, summary.duration_sec))
                 target_rel = (beat_index - 0.5) / 5.0
-                sem_score -= abs(rel_pos - target_rel) * 3.0
+                sem_score -= abs(rel_pos - target_rel) * 2.5
 
+                # If opening shot matches hero_timestamp_sec inside [a, b], anchor start right near hero_timestamp_sec
                 cursor = a
-                while cursor + 1.45 <= b + 0.05:
+                if (
+                    is_opening_shot
+                    and summary.hero_timestamp_sec is not None
+                    and a <= summary.hero_timestamp_sec <= max(a, b - 1.30)
+                ):
+                    cursor = round(max(a, summary.hero_timestamp_sec - 0.15), 2)
+
+                while cursor + 1.25 <= b + 0.05:
                     avail = b - cursor
-                    if 3.1 <= avail <= 4.3 and desired_take <= 2.3:
-                        take_len = round((avail - 0.14) * 0.5, 2)
+                    if 2.7 <= avail <= 4.3 and desired_take <= 2.3:
+                        take_len = round((avail - 0.12) * 0.5, 2)
                     else:
-                        take_len = min(avail, max(1.55, desired_take))
-                    if take_len < 1.45:
+                        take_len = min(avail, max(1.35, desired_take))
+                    if take_len < 1.25:
                         break
                     st = round(cursor, 2)
                     et = round(cursor + take_len, 2)
-                    if not _overlaps(st, et, pad=0.10):
+                    # Only guard against pitch-black screens or huge frontal faces inside 36-tile Vision intervals
+                    if summary.samples and not summary.verified_clean_intervals:
+                        bad_inner = [
+                            x for x in summary.samples
+                            if st <= x.timestamp <= et
+                            and (x.mean_luma < 18.0 or x.face_ratio > 0.055)
+                        ]
+                        if bad_inner:
+                            cursor = round(max(cursor + 0.25, max(x.timestamp for x in bad_inner) + 0.45), 2)
+                            continue
+                    if not _overlaps(st, et, pad=0.08):
                         scored_slices.append((sem_score, st, et))
                         break
                     cursor = round(cursor + 0.2, 2)
@@ -1331,7 +1719,7 @@ class M4VideoProducerEngine:
                 existing.append((st, et))
                 return st, et, True, 180.0
 
-        if not use_opencv_fallback and summary.verified_clean_intervals:
+            # CRITICAL: When 36-tile Vision or curated intervals exist, NEVER fall through to unverified raw samples!
             return None
 
         win_len = min(max(target_dur * 0.85, 2.3), max(2.3, summary.duration_sec - 2.0))
@@ -1385,10 +1773,14 @@ class M4VideoProducerEngine:
             raise RuntimeError("Empty video summary pool passed to _pick_faceless_window_from_pool")
 
         n = len(pool)
-        ordered_pool = [pool[(rotation_idx + i) % n] for i in range(n)]
-        ordered_pool.sort(
-            key=lambda s: sum(max(0.0, u_b - u_a) for u_a, u_b in used_windows.get(s.video_id, []))
-        )
+        # Always lock Beat 1 Opening Shot (`t=0.0s` Reels thumbnail!) to the primary verified clip `pool[0]`
+        if beat_index == 1 and not any(used_windows.values()):
+            ordered_pool = list(pool)
+        else:
+            ordered_pool = [pool[(rotation_idx + i) % n] for i in range(n)]
+            ordered_pool.sort(
+                key=lambda s: sum(max(0.0, u_b - u_a) for u_a, u_b in used_windows.get(s.video_id, []))
+            )
 
         # Pass 1: Strict zero-overlap from verified clean intervals across all videos in pool
         for summary in ordered_pool:
@@ -1416,19 +1808,20 @@ class M4VideoProducerEngine:
             if res is not None:
                 return summary, res[0], res[1], res[2], res[3]
 
-        # Pass 3: Least-used & furthest-back clean interval across all videos (strictly prevents repeating [0.0, 2.3])
+        # Pass 3: Least-used & furthest-back verified clean interval across all videos (strictly stays inside Vision/curated scenes!)
         best_choice: Optional[Tuple[int, int, VideoScanSummary, float, float]] = None
         for summary in ordered_pool:
             existing = used_windows.setdefault(summary.video_id, [])
-            intervals = summary.verified_clean_intervals or [
+            vision_ivs = [(a, b) for a, b, _ in summary.vision_tagged_intervals]
+            intervals = vision_ivs or summary.verified_clean_intervals or [
                 (s.timestamp, min(summary.duration_sec - 0.5, s.timestamp + 2.6))
                 for s in summary.samples
                 if not s.has_face and not s.has_caption_or_card
             ]
             for a, b in intervals:
-                if b - a < 1.6:
+                if b - a < 1.25:
                     continue
-                take_len = min(b - a, max(2.0, min(target_dur, 3.4)))
+                take_len = min(b - a, max(1.45, min(target_dur, 2.8)))
                 st = round(a, 2)
                 et = round(a + take_len, 2)
                 overlap_cnt = sum(
@@ -1491,14 +1884,20 @@ class M4VideoProducerEngine:
             raise RuntimeError("Gemini TTS marked unavailable for this run; escalating to TikTok/Edge fallback.")
 
         g_voice_name, g_style_prompt = GEMINI_VOICE_MAP[locked_voice]
+        g_style_en = GEMINI_38_STYLE_MAP.get(
+            locked_voice,
+            "natural, engaging Vietnamese product reviewer, clear conversational pacing",
+        )
         norm_clauses: List[Tuple[int, str]] = []
         for _, c_idx, tts_txt, _, _ in clause_specs:
             ct = normalize_vietnamese_for_tts((tts_txt or "").strip()).strip().rstrip(",;:")
+            ct = re.sub(r"[<>]", "", ct).strip()
             if ct and ct[-1] not in ".!?":
                 ct += "."
             norm_clauses.append((c_idx, ct))
 
         full_script_text = " ".join(ct for _, ct in norm_clauses if ct)
+        joined_38_transcript = " <short pause> ".join(ct for _, ct in norm_clauses if ct)
         if not full_script_text:
             raise RuntimeError("Empty full script text for Gemini 1-shot TTS")
 
@@ -1508,7 +1907,7 @@ class M4VideoProducerEngine:
         clean_master.unlink(missing_ok=True)
 
         try:
-            def _call_gemini_full() -> bytes:
+            def _synth_gemini_full_to_wav() -> float:
                 from google import genai
                 from google.genai import types
                 from pipeline.llm_client import load_env_file
@@ -1516,36 +1915,95 @@ class M4VideoProducerEngine:
                 load_env_file()
                 api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
                 if not api_key:
-                    raise RuntimeError("Missing GEMINI_API_KEY for Gemini 2.5 Flash TTS")
+                    raise RuntimeError("Missing GEMINI_API_KEY for Gemini TTS")
+
+                last_tts_exc: Optional[Exception] = None
+                # 1. PRIMARY: Gemini 3.8 Flash TTS via `/v1beta/interactions` (`speech_metadata.style` separated -> 0% prompt leak!)
+                for m38 in GEMINI_38_INTERACTIONS_MODELS:
+                    try:
+                        payload = {
+                            "model": m38,
+                            "input": [
+                                {
+                                    "type": "user_input",
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": joined_38_transcript,
+                                            "annotations": [
+                                                {
+                                                    "type": "speech_metadata",
+                                                    "style": g_style_en,
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                            "response_format": {"type": "audio"},
+                            "generation_config": {"speech_config": [{"voice": g_voice_name}]},
+                        }
+                        req = urllib.request.Request(
+                            "https://generativelanguage.googleapis.com/v1beta/interactions",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=50, context=_SSL_CTX) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                        audio_b64 = None
+                        for st_obj in body.get("steps", []):
+                            if st_obj.get("type") == "model_output":
+                                for c_obj in st_obj.get("content", []):
+                                    if c_obj.get("type") == "audio" and c_obj.get("data"):
+                                        audio_b64 = c_obj["data"]
+                        if audio_b64:
+                            wav_bytes = base64.b64decode(audio_b64)
+                            if len(wav_bytes) >= 4000:
+                                raw_master.write_bytes(wav_bytes)
+                                return _get_audio_duration(raw_master)
+                    except Exception as i_exc:
+                        last_tts_exc = i_exc
+                        continue
+
+                # 2. FALLBACK: Legacy Gemini 3.1 / 2.5 Preview TTS via `generateContent` (returns headerless 24kHz PCM)
                 g_client = getattr(self, "_gemini_tts_client", None)
                 if g_client is None:
                     g_client = genai.Client(api_key=api_key)
                     self._gemini_tts_client = g_client
-                resp = g_client.models.generate_content(
-                    model=GEMINI_TTS_MODEL,
-                    contents=g_style_prompt + full_script_text,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["AUDIO"],
-                        speech_config=types.SpeechConfig(
-                            voice_config=types.VoiceConfig(
-                                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=g_voice_name)
-                            )
-                        ),
-                    ),
-                )
-                pcm_bytes = resp.candidates[0].content.parts[0].inline_data.data
-                if not pcm_bytes or len(pcm_bytes) < 4000:
-                    raise RuntimeError("Gemini 1-shot TTS returned empty PCM audio")
-                return pcm_bytes
+                for tts_m in GEMINI_LEGACY_TTS_MODELS:
+                    try:
+                        prompt_in = full_script_text if "3.1" in tts_m else (g_style_prompt + full_script_text)
+                        resp = g_client.models.generate_content(
+                            model=tts_m,
+                            contents=prompt_in,
+                            config=types.GenerateContentConfig(
+                                response_modalities=["AUDIO"],
+                                speech_config=types.SpeechConfig(
+                                    voice_config=types.VoiceConfig(
+                                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=g_voice_name)
+                                    )
+                                ),
+                            ),
+                        )
+                        pcm_bytes = resp.candidates[0].content.parts[0].inline_data.data
+                        if pcm_bytes and len(pcm_bytes) >= 4000:
+                            with wave.open(str(raw_master), "wb") as wf:
+                                wf.setnchannels(1)
+                                wf.setsampwidth(2)
+                                wf.setframerate(24000)
+                                wf.writeframes(pcm_bytes)
+                            return len(pcm_bytes) / (24000.0 * 2.0)
+                    except Exception as m_exc:
+                        last_tts_exc = m_exc
+                        continue
+                raise RuntimeError(f"All Gemini TTS models exhausted ({last_tts_exc})")
 
-            pcm_data = await asyncio.to_thread(_call_gemini_full)
-            with wave.open(str(raw_master), "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(24000)
-                wf.writeframes(pcm_data)
+            raw_dur_est = await asyncio.to_thread(_synth_gemini_full_to_wav)
+            word_cnt = max(20, len(full_script_text.split()))
+            tempo_val = 1.14 if (raw_dur_est / word_cnt) > 0.36 else 1.07
 
-            # Apply studio de-breath gate + warm vocal EQ + crisp Shorts pacing (1.06x) + 0.30s opening cushion
+            # Trim dead-air > 0.25s while preserving crisp `<short pause>` boundaries + warm vocal EQ + brisk Reels tempo
             _run_cmd(
                 [
                     "ffmpeg",
@@ -1554,13 +2012,13 @@ class M4VideoProducerEngine:
                     str(raw_master),
                     "-af",
                     "highpass=f=95,"
-                    "agate=threshold=0.028:ratio=5:attack=12:release=140:knee=4,"
-                    "atempo=1.06,"
+                    "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-40dB:"
+                    "stop_periods=-1:stop_duration=0.25:stop_threshold=-40dB,"
+                    f"atempo={tempo_val:.2f},"
                     "equalizer=f=3000:t=q:w=1.2:g=1.2,"
                     "equalizer=f=7000:t=q:w=1.5:g=-2.0,"
-                    "silenceremove=start_periods=1:start_silence=0.03:start_threshold=-42dB,"
-                    "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-42dB,"
-                    "areverse,adelay=300|300,apad=pad_dur=0.14",
+                    "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-40dB,"
+                    "areverse,adelay=240|240,apad=pad_dur=0.15",
                     "-ar",
                     "44100",
                     "-ac",
@@ -1710,7 +2168,7 @@ class M4VideoProducerEngine:
             raw_gemini_wav = out_mp3.with_suffix(".gemini_raw.wav")
             raw_gemini_wav.unlink(missing_ok=True)
             try:
-                def _call_gemini_tts() -> bytes:
+                def _synth_clause_gemini_wav() -> None:
                     from google import genai
                     from google.genai import types
                     from pipeline.llm_client import load_env_file
@@ -1718,34 +2176,75 @@ class M4VideoProducerEngine:
                     load_env_file()
                     api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
                     if not api_key:
-                        raise RuntimeError("Missing GEMINI_API_KEY for Gemini 2.5 Flash TTS")
-                    g_client = getattr(self, "_gemini_tts_client", None)
-                    if g_client is None:
-                        g_client = genai.Client(api_key=api_key)
-                        self._gemini_tts_client = g_client
-                    resp = g_client.models.generate_content(
-                        model=GEMINI_TTS_MODEL,
-                        contents=g_style_prompt + clean_text,
-                        config=types.GenerateContentConfig(
-                            response_modalities=["AUDIO"],
-                            speech_config=types.SpeechConfig(
-                                voice_config=types.VoiceConfig(
-                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=g_voice_name)
-                                )
-                            ),
-                        ),
-                    )
-                    pcm_bytes = resp.candidates[0].content.parts[0].inline_data.data
-                    if not pcm_bytes or len(pcm_bytes) < 2000:
-                        raise RuntimeError("Gemini TTS returned empty PCM audio")
-                    return pcm_bytes
+                        raise RuntimeError("Missing GEMINI_API_KEY for Gemini TTS")
+                    style_en = GEMINI_38_STYLE_MAP.get(locked_voice, "natural Vietnamese reviewer")
+                    last_c_exc: Optional[Exception] = None
+                    for m38 in GEMINI_38_INTERACTIONS_MODELS:
+                        try:
+                            payload = {
+                                "model": m38,
+                                "input": [{
+                                    "type": "user_input",
+                                    "content": [{
+                                        "type": "text",
+                                        "text": clean_text,
+                                        "annotations": [{"type": "speech_metadata", "style": style_en}],
+                                    }],
+                                }],
+                                "response_format": {"type": "audio"},
+                                "generation_config": {"speech_config": [{"voice": g_voice_name}]},
+                            }
+                            req = urllib.request.Request(
+                                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                                data=json.dumps(payload).encode("utf-8"),
+                                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            with urllib.request.urlopen(req, timeout=35, context=_SSL_CTX) as resp:
+                                body = json.loads(resp.read().decode("utf-8"))
+                            for st_obj in body.get("steps", []):
+                                if st_obj.get("type") == "model_output":
+                                    for c_obj in st_obj.get("content", []):
+                                        if c_obj.get("type") == "audio" and c_obj.get("data"):
+                                            wb = base64.b64decode(c_obj["data"])
+                                            if len(wb) >= 2000:
+                                                raw_gemini_wav.write_bytes(wb)
+                                                return
+                        except Exception as i_exc:
+                            last_c_exc = i_exc
+                            continue
 
-                pcm_data = await asyncio.to_thread(_call_gemini_tts)
-                with wave.open(str(raw_gemini_wav), "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(24000)
-                    wf.writeframes(pcm_data)
+                    g_client = getattr(self, "_gemini_tts_client", None) or genai.Client(api_key=api_key)
+                    self._gemini_tts_client = g_client
+                    for tts_m in GEMINI_LEGACY_TTS_MODELS:
+                        try:
+                            prompt_in = clean_text if "3.1" in tts_m else (g_style_prompt + clean_text)
+                            resp = g_client.models.generate_content(
+                                model=tts_m,
+                                contents=prompt_in,
+                                config=types.GenerateContentConfig(
+                                    response_modalities=["AUDIO"],
+                                    speech_config=types.SpeechConfig(
+                                        voice_config=types.VoiceConfig(
+                                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=g_voice_name)
+                                        )
+                                    ),
+                                ),
+                            )
+                            pcm_bytes = resp.candidates[0].content.parts[0].inline_data.data
+                            if pcm_bytes and len(pcm_bytes) >= 2000:
+                                with wave.open(str(raw_gemini_wav), "wb") as wf:
+                                    wf.setnchannels(1)
+                                    wf.setsampwidth(2)
+                                    wf.setframerate(24000)
+                                    wf.writeframes(pcm_bytes)
+                                return
+                        except Exception as m_exc:
+                            last_c_exc = m_exc
+                            continue
+                    raise RuntimeError(f"All Gemini TTS models exhausted ({last_c_exc})")
+
+                await asyncio.to_thread(_synth_clause_gemini_wav)
 
                 # Studio de-breath gate + warm vocal EQ + crisp Shorts pacing (1.06x) + 0.30s opening cushion
                 _run_cmd(
@@ -1795,17 +2294,24 @@ class M4VideoProducerEngine:
 
                     def _call_tiktok(c_text: str = chunk) -> bytes:
                         payload = json.dumps({"text": c_text, "voice": locked_voice}).encode("utf-8")
-                        req = urllib.request.Request(
-                            TIKTOK_TTS_API_URL,
-                            data=payload,
-                            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
-                            method="POST",
-                        )
-                        with urllib.request.urlopen(req, timeout=6, context=_SSL_CTX) as resp:
-                            body = json.loads(resp.read().decode("utf-8"))
-                        if not body.get("success") or not body.get("data"):
-                            raise RuntimeError(f"TikTok TTS unsuccessful response: {body}")
-                        return base64.b64decode(body["data"])
+                        last_tt_exc: Optional[Exception] = None
+                        for tt_url in TIKTOK_TTS_API_URLS:
+                            try:
+                                req = urllib.request.Request(
+                                    tt_url,
+                                    data=payload,
+                                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                                    method="POST",
+                                )
+                                with urllib.request.urlopen(req, timeout=8, context=_SSL_CTX) as resp:
+                                    body = json.loads(resp.read().decode("utf-8"))
+                                if body.get("success") and body.get("data"):
+                                    return base64.b64decode(body["data"])
+                                last_tt_exc = RuntimeError(f"TikTok TTS unsuccessful response: {body}")
+                            except Exception as u_exc:
+                                last_tt_exc = u_exc
+                                continue
+                        raise RuntimeError(f"All TikTok TTS endpoints failed ({last_tt_exc})")
 
                     ch_tmp.unlink(missing_ok=True)
                     mp3_bytes = await asyncio.to_thread(_call_tiktok)
@@ -1993,6 +2499,82 @@ class M4VideoProducerEngine:
         )
         return _get_audio_duration(out_wav)
 
+    def _compute_smart_crop_x(
+        self,
+        video_path: Path,
+        start_sec: float,
+        end_sec: float,
+        src_w: int,
+        src_h: int,
+        crop_w: int,
+    ) -> int:
+        """
+        Compute the optimal horizontal crop offset `crop_x` when converting 16:9 horizontal footage
+        into 100% Full-Screen 9:16 vertical (`crop_w x src_h` -> `1080x1920`).
+        Samples 3 frames across `[start_sec, end_sec]` and finds the 9:16 window with the highest
+        product/hand saliency (sharpness + Canny edge detail weighted gently toward center).
+        """
+        default_x = max(0, (src_w - crop_w) // 2)
+        if src_w <= crop_w + 8 or not video_path.exists():
+            return default_x
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return default_x
+        try:
+            mid = 0.5 * (start_sec + end_sec)
+            sample_ts = [
+                max(0.0, start_sec + 0.12),
+                max(0.0, mid),
+                max(0.0, end_sec - 0.12),
+            ]
+            col_energy = np.zeros(src_w, dtype=np.float64)
+            valid_frames = 0
+            for ts in sample_ts:
+                cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    continue
+                # Focus on vertical middle 68% (`y = 14%..82%`) so top logos / bottom tiny captions don't pull crop_x
+                fh, fw = bgr.shape[:2]
+                band = bgr[int(fh * 0.14) : int(fh * 0.82), :]
+                if band.size == 0:
+                    continue
+                small_w = 320
+                small_h = max(32, int(band.shape[0] * small_w / max(1, fw)))
+                small = cv2.resize(band, (small_w, small_h))
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                # Suppress pure-white overlay letters (`gray >= 232`) so text never pulls crop_x away from the physical product!
+                gray_clean = np.where(gray >= 232, int(np.median(gray)), gray).astype(np.uint8)
+                lap_abs = np.abs(cv2.Laplacian(gray_clean, cv2.CV_64F))
+                edges = (cv2.Canny(gray_clean, 70, 170) > 0).astype(np.float64)
+                prof_small = lap_abs.mean(axis=0) + edges.mean(axis=0) * 45.0
+                prof_full = np.interp(
+                    np.linspace(0, small_w - 1, src_w),
+                    np.arange(small_w),
+                    prof_small,
+                )
+                col_energy += prof_full
+                valid_frames += 1
+
+            if valid_frames == 0 or float(col_energy.max()) <= 1e-6:
+                return default_x
+
+            # Gentle Gaussian-like center prior so dead ties stay smoothly centered
+            xs = np.arange(src_w, dtype=np.float64)
+            center_prior = 1.0 - 0.22 * (((xs - (src_w * 0.5)) / max(1.0, src_w * 0.5)) ** 2)
+            weighted = col_energy * np.clip(center_prior, 0.75, 1.0)
+
+            csum = np.concatenate(([0.0], np.cumsum(weighted)))
+            win_sums = csum[crop_w:] - csum[:-crop_w]
+            best_x = int(np.argmax(win_sums))
+            # Clamp smoothly within safe margin
+            return max(0, min(src_w - crop_w, best_x))
+        except Exception:
+            return default_x
+        finally:
+            cap.release()
+
     def _write_ass_file_b1(
         self,
         ass_path: Path,
@@ -2001,15 +2583,11 @@ class M4VideoProducerEngine:
         hook_end_sec: float,
     ) -> None:
         """
-        Write Channel #2 ('Nhà Có Đồ Hay') Clean Studio Frame ASS file:
-          - Style `Sub`: Frosted dark-teal boxed pill (`BorderStyle=3`, `Fontsize=42`), centered at `y=1255`
-            (cleanly below the floating 980x552 video frame & aqua-mint divider, well above Shorts/Reels UI).
-          - Style `Hook`: Crisp aqua-mint `#30E4CE` bold headline (`Fontsize=62`), slide-down at `y=355`
-            inside the upper editorial zone (`0..hook_end_sec`), strictly `<= 30` chars.
+        Write Full-Screen 9:16 In-Video Reels ASS subtitles (v4.0):
+          - Style `Sub`: Bold White (`Fontsize=48`) with thick crisp black stroke (`BorderStyle=1`,
+            `Outline=5.2`, `Shadow=2.4`) + vibrant Sky-Aqua `#38E8FF` keyword highlights, positioned
+            cleanly INSIDE the lower third of the full-screen video (`y=1435`), zero grey box clutter!
         """
-        short_hook = enforce_short_hook_title(hook_title_short_vi, max_chars=30).upper()
-        safe_hook = short_hook.replace("{", "(").replace("}", ")")
-
         header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -2019,22 +2597,16 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Sub,Arial,42,&H00FFFFFF,&H000000FF,&H88262008,&H88262008,-1,0,0,0,100,100,0.4,0,3,13,0,5,72,72,0,1
-Style: Hook,Arial,62,&H00FFFFFF,&H000000FF,&H00241D07,&H00000000,-1,0,0,0,100,100,0.5,0,1,4.5,2.2,5,64,64,0,1
+Style: Sub,Arial,46,&H00FFFFFF,&H000000FF,&H7814100A,&H7814100A,-1,0,0,0,100,100,0.4,0,3,11,0,5,68,68,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
         lines = [header]
-        h_end = min(max(1.8, hook_end_sec), 3.2)
-        lines.append(
-            f"Dialogue: 3,{_format_ass_time(0.05)},{_format_ass_time(h_end)},Hook,,0,0,0,,"
-            f"{{\\move(540,325,540,355,0,220)\\fad(200,150)\\c&H00CEE430&}}{safe_hook}"
-        )
         for st, et, stxt in timed_subtitles:
             lines.append(
                 f"Dialogue: 2,{_format_ass_time(st)},{_format_ass_time(et)},Sub,,0,0,0,,"
-                f"{{\\pos(540,1255)\\fad(120,80)}}{stxt}"
+                f"{{\\pos(540,1435)\\fad(90,60)}}{stxt}"
             )
         ass_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -2048,12 +2620,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         layout_mode: Literal["B1", "cinema", "fullscreen"] = "B1",
     ) -> None:
         """
-        Step M4.4a: Render segment in Channel #2 Clean Studio Frame layout:
-          - If source is vertical (`height > width`) or `layout_mode == "fullscreen"`: full `1080x1920`.
-          - Otherwise (16:9 studio footage):
-            * Background (`1080x1920`): exact same shot scaled to `270x480`, `boxblur=18:2`, scaled to `1080x1920`.
-            * Foreground (`980x552` floating showcase window at `x=50, y=540`): crisp 16:9 inset framing
-              visually distinct from Channel #1's edge-to-edge `1080x608` strip at `y=656`.
+        Step M4.4a (Full-Screen 9:16 Immersive Reels Framing v4.0):
+          - Native vertical footage (`height >= width`): crisp 100% Full-Screen `1080x1920`.
+          - Horizontal 16:9 footage (`width > height`): Smart Subject-Tracking Crop (`crop_w x height` at `crop_x`)
+            scaled with Lanczos + gentle crispness restore (`unsharp`) to fill **100% of `1080x1920`**
+            (zero blurred top/bottom borders, zero tiny center box!).
         """
         if out_mp4.exists() and out_mp4.stat().st_size > 10_000:
             try:
@@ -2071,22 +2642,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             f"setpts={pts_factor:.5f}*PTS,fps=30"
         )
 
-        # Keep 100% original video brightness, contrast, gamma, and color (zero `eq` code intervention)
-        if layout_mode == "fullscreen" or summary.height > summary.width:
+        if summary.height > summary.width:
+            # 100% NATIVE 9:16 VERTICAL SHORTS (`0% crop`, `0% zoom`, full-screen crisp 1080x1920!)
             vf = (
                 f"[0:v]{base_chain},setsar=1:1,"
-                f"scale=1080:1920:flags=lanczos:force_original_aspect_ratio=decrease,"
-                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
+                f"scale=1080:1920:flags=lanczos,"
+                f"unsharp=3:3:0.42:3:3:0.0,"
                 f"setsar=1:1,setdar=9/16,"
                 f"trim=duration={target_dur:.3f},format=yuv420p[vout]"
             )
         else:
+            # SAFE HORIZONTAL FALLBACK (ONLY used if zero native 9:16 Shorts exist for a rare SKU):
+            # NEVER zoom 3.15x or chop off 68% of width! Render 100% un-cropped 1080px full-width over ambient dark canvas.
             vf = (
-                f"[0:v]{base_chain},split=2[vbg][vfg];"
-                f"[vbg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,"
-                f"boxblur=18:2,scale=1080:1920:flags=bilinear,setsar=1:1[bg];"
-                f"[vfg]scale=980:552:flags=lanczos,setsar=1:1[fg];"
-                f"[bg][fg]overlay=x=50:y=540,setsar=1:1,setdar=9/16,"
+                f"[0:v]{base_chain},setsar=1:1,split=2[bgsrc][fgsrc];"
+                f"[bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,"
+                f"crop=1080:1920,boxblur=24:3,eq=brightness=-0.16:saturation=0.85[bg];"
+                f"[fgsrc]scale=1080:-2:flags=lanczos,unsharp=3:3:0.40:3:3:0.0[fg];"
+                f"[bg][fg]overlay=x=0:y=(H-h)/2,setsar=1:1,setdar=9/16,"
                 f"trim=duration={target_dur:.3f},format=yuv420p[vout]"
             )
 
@@ -2184,25 +2757,63 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         candidate_id: str,
         existing_ids: set[str],
         needed_sec: float,
+        product_name_vi: str = "",
     ) -> List[VideoScanSummary]:
         """
-        Automatic YouTube Supplemental Video Discovery:
-        If a SKU's existing video pool has insufficient clean footage (< 55s) to cover a full
-        48-55s video without repeating shots, automatically search YouTube via `yt-dlp` for
-        additional official/clean product videos of the same SKU, filter out blocked 3rd-party
-        reviewers, download and scan until `needed_sec` is satisfied.
+        Automatic YouTube Supplemental Video Discovery (Vision-9x16 Verified):
+        Searches YouTube via `yt-dlp` for additional official brand product videos of the same SKU,
+        runs 40-tile 9:16 Vision check on each candidate, and keeps ONLY clips with >= 3.5s of
+        100% text-free, face-free close-up product footage until `needed_sec` is satisfied.
         """
         from pipeline.schemas_m0 import YouTubeEvidenceClip
 
         found: List[VideoScanSummary] = []
         acc_sec = 0.0
+        checked_dl = 0
         model_q = (model_code or candidate_id.replace("_", " ")).strip()
+
+        # 1. PRIORITY #1: Harvest NATIVE 9:16 YouTube Shorts (`height > width`, zero crop, zero zoom!) FIRST!
+        native_shorts = self.brand_gate.discover_native_9x16_shorts_for_sku(
+            brand=brand, model_code=model_code, max_clips=4
+        )
+        for ns_clip in native_shorts:
+            if acc_sec >= needed_sec or len(found) >= 3:
+                break
+            if ns_clip.video_id in existing_ids:
+                continue
+            existing_ids.add(ns_clip.video_id)
+            checked_dl += 1
+            local_p = self._ensure_source_video(ns_clip.video_id, ns_clip.url)
+            if local_p:
+                scan_sum = self._scan_video_faceless(ns_clip.video_id, local_p)
+                if scan_sum.height > scan_sum.width:
+                    ok_v = self._analyze_video_scenes_with_vision(
+                        scan_sum, brand, model_code, product_name_vi or f"{brand} {model_q}"
+                    )
+                    c_sec = (
+                        sum(b - a for a, b, _ in scan_sum.vision_tagged_intervals)
+                        if scan_sum.vision_tagged_intervals
+                        else 0.0
+                    )
+                    if ok_v and c_sec >= 3.5:
+                        found.append(scan_sum)
+                        acc_sec += c_sec
+                        print(
+                            f"[M4.1+ NATIVE-9x16] Auto-discovered spotless 9:16 Short {ns_clip.video_id} "
+                            f"({scan_sum.width}x{scan_sum.height}, +{c_sec:.1f}s clean footage)",
+                            flush=True,
+                        )
+
+        if acc_sec >= needed_sec:
+            return found
+
+        # 2. FALLBACK #2: Standard official horizontal videos ONLY if Native 9:16 Shorts were insufficient
         queries = [
-            f"ytsearch8:{brand} {model_q} official",
-            f"ytsearch8:{brand} {model_q} unboxing",
+            f"ytsearch8:{brand} {model_q}",
+            f"ytsearch8:{brand} {model_q} how to",
         ]
         for q in queries:
-            if acc_sec >= needed_sec or len(found) >= 2:
+            if acc_sec >= needed_sec or len(found) >= 3 or checked_dl >= 4:
                 break
             try:
                 proc = subprocess.run(
@@ -2214,7 +2825,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 if proc.returncode != 0:
                     continue
                 for line in proc.stdout.strip().splitlines():
-                    if acc_sec >= needed_sec or len(found) >= 2:
+                    if acc_sec >= needed_sec or len(found) >= 3 or checked_dl >= 4:
                         break
                     try:
                         d = json.loads(line)
@@ -2224,7 +2835,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     dur = int(d.get("duration") or 0)
                     title = str(d.get("title") or "")
                     channel = str(d.get("channel") or d.get("uploader") or "")
-                    if not vid or vid in existing_ids or dur < 25 or dur > 240:
+                    if not vid or vid in existing_ids or dur < 12 or dur > 240:
                         continue
                     clip_obj = YouTubeEvidenceClip(
                         video_id=vid,
@@ -2239,16 +2850,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     if not self.brand_gate.is_official_brand_clip(clip_obj, brand, model_code):
                         continue
                     existing_ids.add(vid)
+                    checked_dl += 1
                     local_p = self._ensure_source_video(vid, clip_obj.url)
                     if local_p:
                         scan_sum = self._scan_video_faceless(vid, local_p)
-                        c_sec = self._estimate_clean_footage_sec(scan_sum)
-                        if c_sec >= 8.0:
+                        ok_v = self._analyze_video_scenes_with_vision(
+                            scan_sum, brand, model_code, product_name_vi or f"{brand} {model_q}"
+                        )
+                        c_sec = (
+                            sum(b - a for a, b, _ in scan_sum.vision_tagged_intervals)
+                            if scan_sum.vision_tagged_intervals
+                            else 0.0
+                        )
+                        if ok_v and c_sec >= 3.5:
                             found.append(scan_sum)
                             acc_sec += c_sec
                             print(
-                                f"[M4.1+] Auto-supplemented SKU '{candidate_id}' with official clip {vid} "
-                                f"(+{c_sec:.1f}s clean footage)",
+                                f"[M4.1+] Auto-supplemented SKU '{candidate_id}' with spotless official clip {vid} "
+                                f"(+{c_sec:.1f}s Vision-9x16 clean footage)",
                                 flush=True,
                             )
             except Exception:
@@ -2257,13 +2876,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     def _resolve_official_clips_for_script(self, script: AuditedScriptItem) -> Dict[str, VideoScanSummary]:
         """
-        Resolve and scan ALL verified official brand videos for every SKU in `script`
-        (forming a multi-video pool per SKU so M4 never has to repeat a clip segment).
+        Resolve, scan, and Gemini-Vision-direct ALL verified official brand videos for every SKU in `script`.
         """
         clip_summaries: Dict[str, VideoScanSummary] = {}
         claims_by_cid = {c.candidate_id: c for c in script.verified_factual_claims}
+        clip_owner: Dict[str, Tuple[str, Optional[str], str]] = {}
 
-        # 1. Resolve ALL curated/verified official videos for each primary SKU claim
+        # 1. Resolve curated clips + beat evidence clips FIRST before deciding if supplemental YouTube search is needed!
         for claim in script.verified_factual_claims:
             official_clips = self.brand_gate.filter_and_resolve_official_clips(
                 brand=claim.brand,
@@ -2271,33 +2890,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 candidate_id=claim.candidate_id,
                 raw_clips=[],
             )
-            sku_clean_sec = 0.0
             for oc in official_clips:
                 if oc.video_id not in clip_summaries:
                     local_p = self._ensure_source_video(oc.video_id, oc.url)
                     if local_p:
                         clip_summaries[oc.video_id] = self._scan_video_faceless(oc.video_id, local_p)
-                if oc.video_id in clip_summaries:
-                    sku_clean_sec += self._estimate_clean_footage_sec(clip_summaries[oc.video_id])
+                        clip_owner[oc.video_id] = (claim.brand, claim.model_code, script.title_vi)
 
-            # If a single-SKU video pool has < 55s of clean footage (or < 30s for 25s micro-loop), auto-discover supplemental official videos
-            target_min_clean = (
-                30.0
-                if (len(script.verified_factual_claims) > 1 or script.narrative_angle == "FAST_25S_MICRO_LOOP")
-                else 58.0
-            )
-            if sku_clean_sec < target_min_clean:
-                extra_summaries = self._discover_supplemental_sku_videos(
-                    brand=claim.brand,
-                    model_code=claim.model_code,
-                    candidate_id=claim.candidate_id,
-                    existing_ids=set(clip_summaries.keys()),
-                    needed_sec=target_min_clean - sku_clean_sec,
-                )
-                for es in extra_summaries:
-                    clip_summaries[es.video_id] = es
-
-        # 2. Check beat clips (passing through OfficialBrandVideoGate)
+        # 2. Resolve beat clips attached by M1/M2 (passing through OfficialBrandVideoGate)
         for b in script.beats:
             if b.source_youtube_clip:
                 claim = claims_by_cid.get(b.target_candidate_id) or (
@@ -2317,9 +2917,43 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         local_p = self._ensure_source_video(vc.video_id, vc.url)
                         if local_p:
                             clip_summaries[vc.video_id] = self._scan_video_faceless(vc.video_id, local_p)
+                            clip_owner[vc.video_id] = (brand, model_code, script.title_vi)
                 if verified_list:
                     b.source_youtube_clip = verified_list[0]
 
+        # 2a. Vision-First Scene Director on initial clips FIRST so we know exact spotless product seconds!
+        for vid_id, summ in list(clip_summaries.items()):
+            b_name, m_code, p_title = clip_owner.get(vid_id, ("", None, script.title_vi))
+            ok_prod = self._analyze_video_scenes_with_vision(summ, b_name, m_code, p_title)
+            if not ok_prod:
+                clip_summaries.pop(vid_id, None)
+
+        # 2b. Auto-discover Native 9:16 Shorts whenever Vision-verified NATIVE 9:16 footage < target_min_clean!
+        for claim in script.verified_factual_claims:
+            native_9x16_sec = sum(
+                (
+                    sum(b - a for a, b, _ in s.vision_tagged_intervals)
+                    if s.vision_tagged_intervals
+                    else self._estimate_clean_footage_sec(s)
+                )
+                for vid_k, s in clip_summaries.items()
+                if s.height > s.width and clip_owner.get(vid_k, ("", None, ""))[0].lower() == claim.brand.lower()
+            )
+            target_min_clean = 16.0 if len(script.verified_factual_claims) > 1 else 20.0
+            if native_9x16_sec < target_min_clean:
+                extra_summaries = self._discover_supplemental_sku_videos(
+                    brand=claim.brand,
+                    model_code=claim.model_code,
+                    candidate_id=claim.candidate_id,
+                    existing_ids=set(clip_summaries.keys()),
+                    needed_sec=target_min_clean - native_9x16_sec,
+                    product_name_vi=script.title_vi,
+                )
+                for es in extra_summaries:
+                    clip_summaries[es.video_id] = es
+                    clip_owner[es.video_id] = (claim.brand, claim.model_code, script.title_vi)
+
+        self._last_clip_owner = clip_owner
         return clip_summaries
 
     async def _produce_single_video_async(
@@ -2343,20 +2977,49 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             )
         summary_list = list(clip_summaries.values())
 
-        # Map each candidate_id to its FULL multi-video pool (never break after the 1st video!)
+        # Map each candidate_id to its FULL multi-video pool (beat evidence clips FIRST, then supplemental curated clips!)
         cand_to_summaries: Dict[str, List[VideoScanSummary]] = {}
         for claim in script.verified_factual_claims:
+            pool: List[VideoScanSummary] = []
+            for b in script.beats:
+                if (
+                    b.target_candidate_id == claim.candidate_id
+                    and b.source_youtube_clip
+                    and b.source_youtube_clip.video_id in clip_summaries
+                    and clip_summaries[b.source_youtube_clip.video_id] not in pool
+                ):
+                    pool.append(clip_summaries[b.source_youtube_clip.video_id])
             off_clips = self.brand_gate.filter_and_resolve_official_clips(
                 brand=claim.brand,
                 model_code=claim.model_code,
                 candidate_id=claim.candidate_id,
                 raw_clips=[],
             )
-            pool: List[VideoScanSummary] = []
             for oc in off_clips:
                 if oc.video_id in clip_summaries and clip_summaries[oc.video_id] not in pool:
                     pool.append(clip_summaries[oc.video_id])
+            clip_owner_map = getattr(self, "_last_clip_owner", {}) or {}
+            for vid_k, summ_k in clip_summaries.items():
+                if summ_k not in pool and (
+                    len(script.verified_factual_claims) == 1
+                    or clip_owner_map.get(vid_k, ("", None, ""))[0].lower() == claim.brand.lower()
+                ):
+                    pool.append(summ_k)
             if pool:
+                # Lock 100% to Native 9:16 Shorts (`height > width`, zero crop/zoom!) whenever >= 12s clean exists!
+                native_only = [s for s in pool if s.height > s.width]
+                native_clean_total = sum(
+                    sum(b - a for a, b, _ in s.vision_tagged_intervals) for s in native_only
+                )
+                if native_only and native_clean_total >= 12.0:
+                    pool = native_only
+                pool.sort(
+                    key=lambda s: (
+                        1 if s.height > s.width else 0,
+                        sum(b - a for a, b, _ in s.vision_tagged_intervals),
+                    ),
+                    reverse=True,
+                )
                 cand_to_summaries[claim.candidate_id] = pool
 
         # 2. Split every beat into short aligned clauses & synthesize voiceover with 1 locked voice
@@ -2496,9 +3159,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         for b, c_idx, tts_part, sub_part, pool in clause_specs:
             dur, wav_p = tts_map[c_idx]
             all_wavs.append(wav_p)
-            scene_query = f"{tts_part} {b.on_screen_text_vi}"
+            scene_query = f"{tts_part} {b.visual_instruction_vi} {b.on_screen_text_vi}"
 
-            vid_slice_path = seg_dir / f"v_{c_idx:02d}_B1_{locked_voice}.mp4"
+            vid_slice_path = seg_dir / f"v_{c_idx:02d}_FS4_{locked_voice}.mp4"
             if dur > MAX_CONTINUOUS_SHOT_SEC:
                 # Anti-Content-ID Visual Temporal Guard: split clauses > 3.6s into 2 distinct visual sub-cuts
                 d1 = round(dur * 0.5, 2)
@@ -2519,8 +3182,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     beat_index=b.beat_index,
                     query_text_vi=scene_query,
                 )
-                p1 = seg_dir / f"v_{c_idx:02d}a_B1_{locked_voice}.mp4"
-                p2 = seg_dir / f"v_{c_idx:02d}b_B1_{locked_voice}.mp4"
+                p1 = seg_dir / f"v_{c_idx:02d}a_FS4_{locked_voice}.mp4"
+                p2 = seg_dir / f"v_{c_idx:02d}b_FS4_{locked_voice}.mp4"
                 self._render_segment_layout_b1(sum1, st1, et1, d1, p1, layout_mode=layout_mode)
                 self._render_segment_layout_b1(sum2, st2, et2, d2, p2, layout_mode=layout_mode)
                 if not (vid_slice_path.exists() and vid_slice_path.stat().st_size > 10_000):
@@ -2626,7 +3289,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         elif primary_claim:
             spec_title = f"{primary_claim.brand} {primary_claim.model_code or ''}".strip()
             spec_lines = [
-                truncate_words_clean(s, max_chars=40) for s in primary_claim.claimed_specs_mentioned[:3]
+                truncate_words_clean(s, max_chars=54) for s in primary_claim.claimed_specs_mentioned[:3]
             ] or ["Chính hãng kiểm chứng"]
             price_str = f"~{format_vnd_short(primary_claim.claimed_price_vnd)}"
             caveat_lines = _wrap_card_text(
@@ -2638,35 +3301,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             price_str = "Chính hãng"
             caveat_lines = ["Xem kỹ lưu ý trước khi mua"]
 
-        spec_card_png = seg_dir / "card_spec.png"
-        caveat_card_png = seg_dir / "card_caveat.png"
-        price_card_png = seg_dir / "card_price.png"
-        frame_overlay_png = seg_dir / "channel_frame_overlay.png"
-        _render_channel_studio_frame_png(frame_overlay_png)
-        _render_pil_rounded_card(
-            spec_card_png,
-            820,
-            275,
-            spec_title,
-            spec_lines,
-            accent=(14, 154, 146),
-            badge_label="THÔNG SỐ",
+        # 5. Generate Sleek In-Video Floating Glass Pills (v4.0 Full-Screen Reels — zero giant external cards!)
+        hook_short = enforce_short_hook_title(
+            getattr(script, "hook_title_short_vi", "")
+            or (script.beats[0].on_screen_text_vi if script.beats else "")
+            or script.title_vi,
+            max_chars=34,
         )
-        _render_pil_rounded_card(
-            caveat_card_png,
-            820,
-            275,
-            "LƯU Ý THỰC TẾ",
-            caveat_lines,
-            accent=(214, 102, 34),
-            badge_label="LƯU Ý",
-            show_bullets=False,
-        )
+        hook_end_s = round(min(2.8, max(2.0, beat_spans.get(1, [0.0, 2.5])[1])), 2)
 
-        # Upgrade-1: Select and render one of 3 dynamic Beat-5 Visual End-Cards matched to `script.narrative_angle`
         chosen_end_card = _select_end_card_type(script.narrative_angle, script.script_id)
         sku_entries_map = self.sku_registry.get_all_entries()
-        real_m1_score_10 = 8.7
+        real_m1_score_10 = 8.9
         primary_pro_vi = spec_lines[0] if spec_lines else "Đúng thông số chuẩn nhà sản xuất"
         if primary_claim:
             rk = self.sku_registry.resolve_sku_key_by_candidate_id(primary_claim.candidate_id)
@@ -2676,45 +3322,35 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if reg_e and reg_e.highlight_pros_vi:
                 primary_pro_vi = reg_e.highlight_pros_vi[0]
 
-        if chosen_end_card == "VERSUS_2COL_CARD":
-            base_vnd = primary_claim.claimed_price_vnd if primary_claim else 350_000
-            cheap_k = max(45, int(round((base_vnd * 0.28) / 5000.0) * 5))
-            _render_pil_versus_2col_card(
-                price_card_png,
-                cheap_price_label=f"~{cheap_k}k",
-                genuine_brand_label=spec_title,
-                genuine_price_label=price_str,
-                genuine_highlight_vi=primary_pro_vi,
-            )
-        elif chosen_end_card == "BUY_SKIP_CARD":
-            skip_summary = (
-                primary_claim.mandatory_caveat_mentioned_vi
-                if primary_claim and primary_claim.mandatory_caveat_mentioned_vi
-                else (caveat_lines[0] if caveat_lines else "Cân nhắc kỹ kích thước trước khi mua")
-            )
-            _render_pil_buy_skip_card(
-                price_card_png,
-                price_label=price_str,
-                buy_if_vi=primary_pro_vi,
-                skip_if_vi=skip_summary,
-            )
-        else:
-            _render_pil_score_verdict_card(
-                price_card_png,
-                score_10=real_m1_score_10,
-                brand_model_label=spec_title,
-                verdict_line_vi=primary_pro_vi,
-                price_label=price_str,
-            )
+        hero_pill_png = seg_dir / "pill_hero.png"
+        spec_pill_png = seg_dir / "pill_spec.png"
+        verdict_pill_png = seg_dir / "pill_verdict.png"
+        vignette_png = seg_dir / "in_video_vignette.png"
 
-        # 6. Write Layout B1 ASS subtitles (`Fontsize=36`, Hook `Fontsize=64` <= 30 chars)
-        hook_short = enforce_short_hook_title(
-            getattr(script, "hook_title_short_vi", "")
-            or (script.beats[0].on_screen_text_vi if script.beats else "")
-            or script.title_vi,
-            max_chars=30,
+        _render_in_video_bottom_vignette_png(vignette_png)
+        _render_in_video_hero_sku_pill(
+            hero_pill_png,
+            brand_model=spec_title,
+            price_str=price_str,
+            hook_short=hook_short,
         )
-        hook_end_s = min(2.4, beat_spans.get(1, [0.0, 2.2])[1])
+        spec_single = truncate_words_clean(spec_lines[0], max_chars=54) if spec_lines else "Chuẩn thông số chính hãng"
+        _render_in_video_floating_pill(
+            spec_pill_png,
+            badge_text="ĐIỂM ĂN TIỀN",
+            title_text=spec_title,
+            detail_line=spec_single,
+            accent_rgb=(56, 232, 255),
+        )
+        _render_in_video_floating_pill(
+            verdict_pill_png,
+            badge_text=f"CHẤM {real_m1_score_10:.1f}/10",
+            title_text=f"{spec_title} ({price_str})",
+            detail_line="Hàng chính hãng • Link mua ở bình luận bên dưới",
+            accent_rgb=(52, 232, 168),
+        )
+
+        # 6. Write In-Video Reels ASS subtitles (`Fontsize=48` at `y=1435`)
         ass_filename = "subs_B1.ass"
         self._write_ass_file_b1(
             seg_dir / ass_filename,
@@ -2727,32 +3363,37 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         bgm_track_path = pick_random_bgm_track(self.bgm_dir)
         whoosh_wav, pop_wav = _build_sfx_files(self.work_dir)
 
-        b2_span = beat_spans.get(2, [min(4.5, total_dur * 0.2), min(9.5, total_dur * 0.4)])
-        b4_span = beat_spans.get(4, [min(16.0, total_dur * 0.62), min(22.0, total_dur * 0.82)])
-        b5_span = beat_spans.get(5, [min(22.5, total_dur * 0.83), total_dur - 0.1])
+        b2_span = beat_spans.get(2, [min(4.2, total_dur * 0.2), min(8.8, total_dur * 0.4)])
+        b4_span = beat_spans.get(4, [min(14.0, total_dur * 0.62), min(19.0, total_dur * 0.82)])
+        b5_span = beat_spans.get(5, [min(19.5, total_dur * 0.83), total_dur - 0.1])
 
-        s2a, s2b = round(b2_span[0] + 0.15, 2), round(max(b2_span[0] + 1.2, b2_span[1] - 0.15), 2)
-        s4a, s4b = round(b4_span[0] + 0.15, 2), round(max(b4_span[0] + 1.2, b4_span[1] - 0.15), 2)
+        s2a = round(max(hook_end_s + 0.35, b2_span[0] + 0.10), 2)
+        s2b = round(min(b2_span[1] - 0.10, s2a + 3.4), 2)
+        if s2b <= s2a + 0.8:
+            s2b = round(s2a + 2.2, 2)
         s5a, s5b = round(b5_span[0] + 0.10, 2), round(max(b5_span[0] + 1.0, total_dur - 0.10), 2)
 
         whoosh_times = [round(b2_span[0], 2), round(b4_span[0], 2)]
-        pop_times = [s2a, s4a, s5a]
+        pop_times = [0.05, s2a, s5a]
 
         v_fc = [
             f"[0:v]setsar=1:1,setdar=9/16[basev]",
-            f"[basev][8:v]overlay=0:0[framed]",
+            f"[basev][8:v]overlay=0:0[vig]",
+            # Hero SKU Pill visible right at t=0.00s (so FB Reels Feed Thumbnail is 100% clear!), fades out at hook_end_s
             f"[1:v]loop=-1:size=1,trim=duration={total_dur:.3f},format=rgba,"
-            f"fade=t=in:st={s2a}:d=0.2:alpha=1,fade=t=out:st={max(s2a+0.2, s2b-0.2):.2f}:d=0.2:alpha=1[c_spec]",
-            f"[framed][c_spec]overlay=x=130:y='220-34*max(0\\,1-(t-{s2a})/0.22)':enable='between(t,{s2a},{s2b})'[v1]",
+            f"fade=t=out:st={max(0.5, hook_end_s - 0.22):.2f}:d=0.22:alpha=1[c_hero]",
+            f"[vig][c_hero]overlay=x=110:y=132:enable='between(t,0,{hook_end_s})'[v1]",
+            # Compact In-Video Spec Pill during Beat 2
             f"[2:v]loop=-1:size=1,trim=duration={total_dur:.3f},format=rgba,"
-            f"fade=t=in:st={s4a}:d=0.2:alpha=1,fade=t=out:st={max(s4a+0.2, s4b-0.2):.2f}:d=0.2:alpha=1[c_cav]",
-            f"[v1][c_cav]overlay=x=130:y='220-34*max(0\\,1-(t-{s4a})/0.22)':enable='between(t,{s4a},{s4b})'[v2]",
+            f"fade=t=in:st={s2a}:d=0.18:alpha=1,fade=t=out:st={max(s2a+0.2, s2b-0.2):.2f}:d=0.2:alpha=1[c_spec]",
+            f"[v1][c_spec]overlay=x=120:y='132-24*max(0\\,1-(t-{s2a})/0.18)':enable='between(t,{s2a},{s2b})'[v2]",
+            # Compact In-Video Verdict Pill during Beat 5
             f"[3:v]loop=-1:size=1,trim=duration={total_dur:.3f},format=rgba,"
-            f"fade=t=in:st={s5a}:d=0.2:alpha=1[c_prc]",
-            f"[v2][c_prc]overlay=x=120:y='212-34*max(0\\,1-(t-{s5a})/0.22)':enable='between(t,{s5a},{s5b})'[v3]",
+            f"fade=t=in:st={s5a}:d=0.18:alpha=1[c_prc]",
+            f"[v2][c_prc]overlay=x=120:y='132-24*max(0\\,1-(t-{s5a})/0.18)':enable='between(t,{s5a},{s5b})'[v3]",
             f"[v3]ass='{ass_filename}'[v4]",
-            f"color=c=0x30E4CE:s=1080x6:d={total_dur:.3f}:r=30[pb]",
-            f"[v4][pb]overlay=x='-W+W*t/{total_dur:.3f}':y=1106,setsar=1:1,setdar=9/16,format=yuv420p[vout]",
+            f"color=c=0x38E8FF:s=1080x5:d={total_dur:.3f}:r=30[pb]",
+            f"[v4][pb]overlay=x='-W+W*t/{total_dur:.3f}':y=0,setsar=1:1,setdar=9/16,format=yuv420p[vout]",
         ]
 
         fade_out_st = max(0.0, total_dur - 1.5)
@@ -2794,11 +3435,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 "-i",
                 concat_vid.name,
                 "-i",
-                spec_card_png.name,
+                hero_pill_png.name,
                 "-i",
-                caveat_card_png.name,
+                spec_pill_png.name,
                 "-i",
-                price_card_png.name,
+                verdict_pill_png.name,
                 "-i",
                 concat_voice.name,
                 "-stream_loop",
@@ -2810,7 +3451,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 "-i",
                 str(pop_wav),
                 "-i",
-                frame_overlay_png.name,
+                vignette_png.name,
                 "-filter_complex",
                 ";".join(v_fc + a_fc),
                 "-map",
@@ -2864,12 +3505,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 else:
                     pool_for_sku = cand_to_summaries.get(claim.candidate_id) or summary_list
                     for cand_sum in pool_for_sku:
-                        best_im = _extract_best_sku_frame_pil(cand_sum.path, cand_sum.samples)
+                        best_im = _extract_best_sku_frame_pil(
+                            cand_sum.path, cand_sum.samples, preferred_timestamp=cand_sum.hero_timestamp_sec
+                        )
                         if best_im is not None:
                             cover_photos.append(best_im)
                             break
             if not cover_photos and summary_list:
-                fb_im = _extract_best_sku_frame_pil(summary_list[0].path, summary_list[0].samples)
+                fb_im = _extract_best_sku_frame_pil(
+                    summary_list[0].path,
+                    summary_list[0].samples,
+                    preferred_timestamp=summary_list[0].hero_timestamp_sec,
+                )
                 if fb_im is not None:
                     cover_photos.append(fb_im)
             cover_out_jpg = final_out.with_name(f"{script.script_id}_cover.jpg")

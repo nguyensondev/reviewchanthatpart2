@@ -700,6 +700,7 @@ class M5PublisherEngine:
                     "video_id": video_id,
                     "upload_phase": "finish",
                     "video_state": "PUBLISHED",
+                    "thumb_offset": "0",
                     "description": pkg.facebook_reels_caption_full_vi,
                 },
             )

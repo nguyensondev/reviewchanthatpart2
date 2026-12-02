@@ -52,8 +52,8 @@ DATA_DIR = PROJECT_ROOT / "data"
 INPUT_M1_PATH = DATA_DIR / "m1_qualified_skus.json"
 OUTPUT_M2_PATH = DATA_DIR / "m2_script_drafts.json"
 
-DEFAULT_SPEAKING_RATE_WPS = 3.9
-MIN_BEAT_DURATION_SEC = 5.0
+DEFAULT_SPEAKING_RATE_WPS = 3.8
+MIN_BEAT_DURATION_SEC = 3.8
 MAX_ONSCREEN_WORDS = 8
 
 
@@ -64,8 +64,8 @@ def _trim_onscreen_text(text: str, max_words: int = MAX_ONSCREEN_WORDS) -> str:
     return " ".join(words[:max_words])
 
 
-def _cap_beat_voiceover(text: str, max_words: int = 42) -> str:
-    """Normalize whitespace and ensure complete punctuation within 24-42 words per beat (~35-52s total)."""
+def _cap_beat_voiceover(text: str, max_words: int = 32) -> str:
+    """Normalize whitespace and ensure complete punctuation within 14-32 words per beat (~22-32s total)."""
     clean = " ".join(text.strip().split())
     words = clean.split()
     if len(words) <= max_words:
@@ -75,7 +75,7 @@ def _cap_beat_voiceover(text: str, max_words: int = 42) -> str:
     prefix = " ".join(words[:max_words])
     for sep in (".", "!", "?"):
         idx = prefix.rfind(sep)
-        if idx > 0 and len(prefix[:idx].split()) >= 24:
+        if idx > 0 and len(prefix[:idx].split()) >= 12:
             out = prefix[:idx + 1].strip()
             return out
     out = prefix.rstrip(",;:")
@@ -198,11 +198,11 @@ class M2ScriptGeneratorEngine:
             assigned_batch_angles.append(chosen_angle)
 
             if chosen_angle == "FAST_25S_MICRO_LOOP":
-                word_budget_str = "85 – 108 từ (mỗi beat 17 – 22 từ, nhịp siêu tốc dồn dập ~24s – 27s giúp kéo tỷ lệ xem lặp >100%)"
+                word_budget_str = "75 – 95 từ (mỗi beat 14 – 19 từ, nhịp cực nhanh gọn ~20s – 24s, đi thẳng vào thao tác & hiệu quả thật)"
             elif clean_footage_sec < 38.0:
-                word_budget_str = "125 – 145 từ (mỗi beat 24 – 30 từ, tương ứng ~33s – 38s để vừa khít thời lượng video gốc chính hãng mà KHÔNG BAO GIỜ phải lặp cảnh)"
+                word_budget_str = "85 – 108 từ (mỗi beat 16 – 22 từ, tương ứng ~23s – 28s gọn đanh, không lê thê, 0% lặp cảnh)"
             else:
-                word_budget_str = "150 – 180 từ (mỗi beat 29 – 36 từ, tương ứng ~40s – 47s)"
+                word_budget_str = "95 – 120 từ (mỗi beat 18 – 24 từ, tương ứng ~25s – 32s vừa vặn giữ chân người xem tới giây cuối)"
 
             runner_line = (
                 f"  - Mẫu so sánh trực tiếp (`{ru.candidate_id}`): {ru.brand} ({ru.model_code or 'N/A'}) — {ru.product_name_vi} | "
@@ -334,26 +334,26 @@ YÊU CẦU TẠO KỊCH BẢN (`LLMM2BatchGenerationResponse`):
 {multi_rule}
 - MỌI KỊCH BẢN BẮT BUỘC ĐIỀN `hook_title_short_vi` (tiêu đề mở bài hiển thị 2s đầu video, NGẮN GỌN TỐI ĐA 30 KÝ TỰ, có dấu tiếng Việt chuẩn, không dài dòng che nội dung).
 
-KHO 6 FORMAT KỂ CHUYỆN MỚI LẠ KHỚP NGỮ CẢNH (`narrative_angle` — UPGRADE 1):
-Mỗi kịch bản trong `scripts` BẮT BUỘC phải điền đúng `domain`, đúng `category_id`, và dùng đúng `narrative_angle` đã được ghép thông minh cho nhóm đó (TUYỆT ĐỐI KHÔNG HAI KỊCH BẢN NÀO TRONG ĐỢT TRÙNG `narrative_angle`):
-1. `REVERSE_CAVEAT_FIRST` (**Bóc Điểm Trừ Ngay 3 Giây Đầu**): Mở màn Beat 1 bằng lời can ngăn thẳng thắn về giới hạn thật của sản phẩm (*"Khoan xuống tiền mua chiếc ... này nếu bạn..."*) kèm cảnh báo bẫy hàng rẻ -> Beat 2 & 3 lật ngược thế cờ chứng minh vì sao với đúng tệp người dùng thì nó lại cực kỳ đáng giá -> Beat 4 phân tích kỹ cách dùng khắc phục giới hạn đó -> Beat 5 chốt nhanh ai hợp/ai bỏ qua.
-2. `HYPE_VS_REALITY_TEST` (**Thực Chiến Hay Chỉ Làm Màu?**): Mở màn Beat 1 đặt thẳng câu hỏi hoài nghi của đám đông (*"Món ... này thực sự hiệu quả hay chỉ mua về decor làm màu tốn tiền?"*) + so với hàng chợ làm màu -> Beat 2 & 3 giải mã bằng cơ chế vật lý/quang học/thiết kế cốt lõi -> Beat 4 nêu thẳng 1 điểm trừ thực tế -> Beat 5 chấm mức độ thực dụng & mức giá.
-3. `SPEC_TRAP_AND_HIDDEN_COST` (**Thợ Soi Thông Số Ảo & Cái Giá Ngầm**): Mở màn Beat 1 vạch trần chiêu nổ thông số ảo hoặc cái giá ngầm khi ham hàng trôi nổi giá rẻ (dựa đúng dữ liệu `rejected_foils` của M1, không bịa chuyện vô lý) -> Beat 2 & 3 đối chứng thông số chuẩn xác và độ hoàn thiện của hàng chính hãng -> Beat 4 nêu rõ giới hạn thực tế -> Beat 5 chốt bài toán đáng tiền.
-4. `ANTI_DUST_DRAWER_TEST` (**Bài Kiểm Tra Vứt Xó & Độ Lười Đời Thường**): Mở màn Beat 1 chạm trúng tâm lý *"mua về 3 bữa vứt xó đóng bụi vì lích kích/lười vệ sinh"* (như mấy mẫu rẻ khó dùng) -> Beat 2 & 3 chứng minh thao tác gọn lẹ, dễ lau rửa/sử dụng hàng ngày của sản phẩm chính -> Beat 4 nói thẳng điểm trừ thật -> Beat 5 chốt đối tượng dùng mỗi ngày.
-5. `HABIT_DIAGNOSIS_STORY` (**Bắt Bệnh Thói Quen Đời Thường**): Mở màn Beat 1 đọc vị trúng phóc triệu chứng quen thuộc (sáng vội đi làm áo sơ mi nhăn nhúm, nằm nệm hay hắt hơi ngứa lưng, cọ nhà tắm cúi đau lưng, nằm điều hòa khô họng...) -> Beat 2 & 3 dẫn mượt sang cơ chế giải quyết triệt để của sản phẩm chính so với đồ rẻ -> Beat 4 lưu ý thẳng nhược điểm thực tế -> Beat 5 chốt giá & nơi xem hàng chuẩn hãng.
-6. `FAST_25S_MICRO_LOOP` (**Siêu Tốc 24–27 Giây Kéo Loop & Tương Tác**): Tổng độ dài **85 – 108 từ (mỗi beat 17 – 22 từ)**, nhịp dồn dập gãy gọn không rườm rà: Beat 1 vào thẳng vấn đề + bẫy đồ rẻ; Beat 2 & 3 chốt 2–3 điểm sáng ăn tiền nhất; Beat 4 chốt 1 điểm trừ thật trong 1 câu gọn; Beat 5 báo giá + đặt 1 câu hỏi chia 2 thói quen người dùng để kích thích bình luận + chỉ chỗ xem chính hãng.
+KHO 6 PHONG CÁCH KỂ CHUYỆN ĐỜI THỰC — TƯƠI MỚI, CÓ DUYÊN, ĐA SẮC THÁI (`narrative_angle` — V4.0 REELS STYLE):
+Mỗi kịch bản trong `scripts` BẮT BUỘC điền đúng `domain`, `category_id`, và thể hiện RÕ CÁ TÍNH KHÁC BIỆT của `narrative_angle` được giao (TUYỆT ĐỐI KHÔNG VIẾT "1 MÀU" RẬP KHUÔN GIỮA CÁC BÀI):
+1. `HABIT_DIAGNOSIS_STORY` (**Dí Dỏm Tình Huống Đời Thường — Vui Nhộn Duyên Dáng**): Mở màn ngay bằng cảnh huống dở khóc dở cười rất quen ở nhà (mùa mưa giày ướt sũng bốc mùi, sáng vội đi làm áo nhăn như lò xo, cọ nhà tắm mỏi nhừ lưng...) bằng giọng văn hóm hỉnh, duyên dáng -> dẫn mượt vào pha "cứu bồ" gọn lẹ của sản phẩm qua từng thao tác thực tế -> nhắc nhẹ 1 lưu ý nhỏ thật thà -> chốt gọn giá & chỗ mua.
+2. `ANTI_DUST_DRAWER_TEST` (**Thủ Thỉ Ấm Áp — Review Tinh Tế Từng Chi Tiết Cầm Nắm**): Giọng ấm áp, gần gũi như bạn thân khoe món đồ gia dụng mua về dùng mỗi ngày không chán; miêu tả trực diện cảm giác cầm trên tay, nút bấm, cách tháo rửa/cất gọn -> lồng nhẹ 1 giới hạn nhỏ cần biết -> chốt nhẹ nhàng tinh tế.
+3. `FAST_25S_MICRO_LOOP` (**Thực Chiến Trực Diện — Khớp Từng Động Tác Trên Hình 20–24s**): Không rào đón 1 giây nào! Câu 1 vào thẳng hành động trên màn hình (bật máy / rọi đèn / ủi hơi / hút sạch) -> Câu 2–3 chỉ thẳng 2 điểm ăn tiền nhìn thấy ngay bằng mắt -> Câu 4 dặn 1 câu ngắn gọn về giới hạn -> Câu 5 chốt giá đanh gọn.
+4. `HYPE_VS_REALITY_TEST` (**Giải Ngố Thú Vị — Nhìn Nhỏ Mà Có Võ**): Mở bằng sự bất ngờ thú vị giữa vẻ ngoài nhỏ gọn và sức mạnh thực tế khi vận hành (tránh giọng hoài nghi tiêu cực nặng nề!) -> giải thích ngắn gọn cơ chế tạo nên sự khác biệt -> dặn 1 lưu ý thực tế -> chốt ai dùng sẽ mê.
+5. `SPEC_TRAP_AND_HIDDEN_COST` (**Mẹo Chọn Đồ Thông Minh — Khác Biệt Ở Chi Tiết Bên Trong**): Chia sẻ mẹo nhìn nhanh điểm khác biệt giữa hàng làm kỹ của hãng (động cơ, lõi lọc, áp suất hơi, độ khít) với đồ gia công rẻ tiền -> mô tả từng chi tiết vận hành -> 1 lưu ý nhỏ -> chốt mức giá hợp lý.
+6. `REVERSE_CAVEAT_FIRST` (**Thật Thà Mách Nhỏ — Biết Trước Điều Này Dùng Càng Ưng**): Mở bằng một sự thật thú vị ít ai để ý về dòng sản phẩm này (TUYỆT ĐỐI CẤM mở đầu bằng mẫu câu nhàm tai *"Khoan vội mua..."* hay *"Khoan xuống tiền..."*!) -> chỉ ra vì sao hiểu đúng cách dùng thì món này cực kỳ đắc lực -> chốt gọn đối tượng phù hợp.
 
-NGUYÊN TẮC VÀNG: VĂN NÓI ĐỜI THƯỜNG CỦA NGƯỜI THẬT — CẤM TUYỆT ĐỐI VĂN MẪU AI / BROCHURE:
-1. **CẤM TUYỆT ĐỐI các cụm từ sáo rỗng mang mùi AI hoặc thuật ngữ nội bộ**:
-   - CẤM viết trong lời thoại: *"mẫu Quán quân"*, *"mẫu Á quân"*, *"mẫu đối chứng"*, *"Sản phẩm hoàn thiện chắc chắn từ..."*, *"Giải pháp chuẩn chỉnh nhất chính là..."*, *"Hãy đầu tư nghiêm túc vào..."*, *"Mã này trang bị..."*, *"sở hữu tính năng"*, *"mang lại trải nghiệm tuyệt vời"*, *"Tổng kết lại, với khoảng..."*.
-   - Hãy viết đúng như một người bạn / reviewer có nghề đang trò chuyện trực tiếp, tự nhiên, gần gũi và **thể hiện rõ cá tính của `narrative_angle` được giao** ngay từ câu đầu tiên của Beat 1!
-2. **ĐỘ DÀI TỰ NHIÊN THEO ĐÚNG `NGÂN SÁCH ĐỘ DÀI KỊCH BẢN TỐI ƯU` CỦA TỪNG SKU / FORMAT**:
-   - Nếu `narrative_angle == "FAST_25S_MICRO_LOOP"`: viết gọn ghẽ **85 – 108 từ** (17 – 22 từ/beat, trọn câu không cụt ý).
-   - Các format còn lại: bám sát ngân sách từ (`125 – 145 từ` hoặc `150 – 180 từ`) đã tính sẵn ở từng nhóm công năng bên trên.
-3. **NHỊP CÂU CHUẨN NGƯỜI NÓI & CÁCH ĐỌC MÃ MÁY / THÔNG SỐ (BẮT BUỘC ĐỂ AI TTS ĐỌC NHƯ NGƯỜI THẬT)**:
-   - **Ngắt câu rõ nghĩa, dứt khoát**: Mỗi phân cảnh (beat) viết thành **2 câu ngắn rõ nghĩa (mỗi câu khoảng 10 – 16 từ)**, kết thúc dứt khoát bằng dấu chấm `.`, chấm hỏi `?`, hoặc chấm than `!` để giọng đọc ngắt nghỉ đúng nhịp người thật. TUYỆT ĐỐI KHÔNG viết một câu dài lê thê trên 22 từ không có dấu ngắt câu.
-   - **Không đọc mã xuất xưởng & tên tiếng Anh dài kiểu đánh vần từng ký tự**: Tuyệt đối không nhồi mã linh kiện dài khó đọc như `JPF12AV2`, `KTB-3466`, `VS-B01V1`, `YLTD003`, `CKS321GRN`, dấu gạch dưới `A3_Lite`, hay cụm tên tiếng Anh dài (`Baseus A3 Car Vacuum Cleaner`, `Monitor Light Bar`) nguyên xi vào lời thoại `voiceover_vi`! Hãy gọi tự nhiên như reviewer người Việt nói chuyện: *"mẫu máy hút bụi ô tô nhà Baseus"*, *"mẫu máy hút ẩm nhà Daikin"*, *"ấm siêu tốc nhà BlueStone"*, *"mẫu Baseus A3 bản Lite"*.
-   - **Đọc thông số mượt mà dễ nghe**: Viết gọn gàng theo văn nói (VD: *"lực hút 12 nghìn Pa"*, *"pin 4 nghìn mAh"*, *"chỉ số hoàn màu trên 95"*, *"giá khoảng 420 nghìn"*), không nhồi dày đặc ký hiệu `>`, `<`, `/`, `()`, `_` trong cùng một câu thoại.
+NGUYÊN TẮC VÀNG V4.0: VĂN NÓI DUYÊN DÁNG + LỜI THOẠI KHỚP HÀNH ĐỘNG TRÊN HÌNH (VISUAL-LOCKED):
+1. **CẤM TUYỆT ĐỐI VĂN MẪU "1 MÀU" & CÂU MỞ ĐẦU GIÁO ĐIỀU NHÀM TAI**:
+   - **CẤM mở đầu bằng**: *"Khoan vội mua..."*, *"Khoan xuống tiền..."*, *"Đừng vội mua..."*, *"Sai lầm lớn nhất..."*.
+   - **CẤM các cụm sáo rỗng mùi AI**: *"Điểm trừ thực tế là..."*, *"Nhược điểm thực tế là..."*, *"mẫu Quán quân"*, *"mẫu Á quân"*, *"mẫu đối chứng"*, *"Sản phẩm hoàn thiện chắc chắn từ..."*, *"Giải pháp chuẩn chỉnh nhất..."*, *"Mã này trang bị..."*, *"sở hữu tính năng"*, *"mang lại trải nghiệm tuyệt vời"*, *"Tổng kết lại..."*. Thay vì nói *"Điểm trừ thực tế là bình nước nhỏ"*, hãy nói tự nhiên như người dùng thật: *"Có điều bình nước 160ml hơi gọn, ủi tầm bốn năm chiếc áo là bạn nhớ châm thêm nước nhé."*
+2. **MỖI CÂU THOẠI PHẢI BÁM SÁT MỘT HÌNH ẢNH / THAO TÁC CỤ THỂ TRÊN VIDEO (`visual_instruction_vi`)**:
+   - Viết lời thoại sao cho người xem **nghe tới đâu là mắt thấy đúng cảnh đó trên màn hình**: cầm máy trên tay, bật nút nguồn, đèn soi bụi, hơi nước phun phẳng áo, tháo hộp bụi rửa nước, gập gọn cất tủ...
+   - Ở `visual_instruction_vi` của từng beat, ghi rõ các từ khóa hành động/chi tiết vật lý bằng tiếng Việt (VD: *"Cận cảnh tay cầm xoay thân máy và bấm nút nguồn"*, *"Đầu hút rọi đèn xanh hút sạch bụi trên sàn gỗ"*) để bộ Đạo diễn Hình ảnh AI (M4 Vision) ghép chính xác đoạn video đó vào đúng câu thoại!
+3. **NHỊP CÂU NGẮN GỌN, NẢY NHỊP (ĐỂ CẮT CẢNH NHANH 1.8S – 2.5S & ĐỌC TTS TỰ NHIÊN)**:
+   - Mỗi phân cảnh (beat) chỉ viết **1 đến 2 câu ngắn gọn, súc tích (mỗi câu 8 – 14 từ)**, đi thẳng trọng tâm, tuyệt đối không viết câu dài lê thê hay lặp ý.
+   - Không đọc mã linh kiện khó đọc (`KTB-3466`, `CKS321GRN`, `A3_Lite`); gọi tự nhiên gắn gọn tên hãng/dòng máy để người xem nhớ ngay đây là sản phẩm gì ngay từ Beat 1–2.
+   - Đọc thông số mượt theo văn nói (*"lực hút 13 nghìn Pa"*, *"nóng lên chỉ sau 26 giây"*, *"tầm 350 nghìn"*).
 4. **LOGIC CÔNG NĂNG THỰC TẾ & CÂU CHỐT MẠCH LẠC (CẤM CHÊ SAI MỤC ĐÍCH THIẾT KẾ)**:
    - **Nhược điểm (Beat 4) PHẢI đúng phạm vi sử dụng thật của sản phẩm**: Tuyệt đối KHÔNG chê sai bản chất thiết kế (VD: sản phẩm là *máy hút bụi ô tô cầm tay / Car Vacuum* thì CẤM chê *"hút ghế sofa lớn yếu"* hay *"không dọn nổi cả căn nhà"* — thay vào đó hãy nêu đúng nhược điểm thật khi dùng đúng mục đích như *hộc bụi nhỏ cần đổ thường xuyên, pin ở chế độ lực hút mạnh chỉ trụ khoảng 15 phút, tiếng ồn khá rõ khi bật max*).
    - **Câu chốt (Beat 5) PHẢI nhất quán 100% với Beat 1–4**: Chốt gãy gọn, rõ ràng **ai nên mua — ai nên bỏ qua**, đúng đối tượng và đúng công năng xuyên suốt toàn bài, tuyệt đối không viết câu chốt chung chung, gượng ép hay mâu thuẫn với phần đánh giá phía trên.
@@ -364,12 +364,13 @@ NGUYÊN TẮC VÀNG: VĂN NÓI ĐỜI THƯỜNG CỦA NGƯỜI THẬT — CẤM 
    - Beat 4 (`HONEST_CAVEAT`): Nói rõ nhược điểm thực tế từ `honest_caveat_vi` dưới góc nhìn công bằng (ai thấy bất tiện, ai dùng vẫn rất ổn).
    - Beat 5 (`VALUE_VERDICT_CTA`): Chốt nhanh ai nên mua ở mức giá ~`estimated_market_price_vnd` (kèm câu hỏi ngắn gợi bình luận tự nhiên nếu hợp mạch) và nhắn nhẹ tham khảo gian hàng chính hãng ở phần bình luận/bio.
 
-RÀNG BUỘC KỸ THUẬT & NGÔN NGỮ TUYỆT ĐỐI (ZERO TOLERANCE):
-- NGÔN NGỮ VOICEOVER, PHỤ ĐỀ & TIÊU ĐỀ: BẮT BUỘC 100% viết bằng **tiếng Việt CÓ DẤU ĐẦY ĐỦ (UTF-8 chuẩn)**, đúng chính tả, câu văn hoàn chỉnh không cụt ý. TUYỆT ĐỐI CẤM viết tiếng Việt không dấu (ASCII) ở bất kỳ từ hay câu nào — chỉ cần 1 cụm từ mất dấu là toàn bộ kịch bản bị hủy bỏ vì làm hỏng AI TTS!
+RÀNG BUỘC TRUNG THỰC, CHỐNG CHÉM GIÓ & CHỐNG NÓI QUÁ (ZERO HYPERBOLE / ZERO HALLUCINATION):
+- **CẤM TUYỆT ĐỐI NÓI QUÁ / PHÓNG ĐẠI / TÂNG BỐC LỐ**: CẤM dùng các từ thổi phồng như *"tuyệt đối"*, *"sạch tuyệt đối 100%"*, *"chống rối tuyệt đối"*, *"vô đối"*, *"thần thánh"*, *"đỉnh nhất thế giới"*, *"không có đối thủ"*, *"chấp hết mọi"*, *"hoàn hảo không tì vết"*, *"dùng cả đời không hỏng"*, *"xóa sổ hoàn toàn"*. Hãy diễn đạt khách quan, chừng mực, đúng kiểm chứng thực tế (*"xử lý gọn tóc rụng và lông thú"*, *"làm phẳng nhanh nếp nhăn áo sơ mi"*, *"lọc hiệu quả bụi mịn trong phòng ngủ nhỏ"*).
+- **CẤM TUYỆT ĐỐI BỊA ĐẶT / CHÉM GIÓ THÔNG SỐ**: Mọi con số (lực hút Pa/AW, công suất W, dung tích ml, thời gian làm nóng/sạc, màng lọc HEPA, độ ồn dB, giá bán) BẮT BUỘC lấy đúng 100% từ dữ liệu M1 đã cho. Thông số nào M1 không ghi thì TUYỆT ĐỐI không tự suy diễn hay thêm thắt!
+- NGÔN NGỮ VOICEOVER, PHỤ ĐỀ & TIÊU ĐỀ: BẮT BUỘC 100% viết bằng **tiếng Việt CÓ DẤU ĐẦY ĐỦ (UTF-8 chuẩn)**, đúng chính tả, câu văn hoàn chỉnh không cụt ý. TUYỆT ĐỐI CẤM viết tiếng Việt không dấu (ASCII) ở bất kỳ từ hay câu nào!
 - `target_candidate_id` ở mỗi beat phải dùng đúng chuỗi `candidate_id` có thật trong dữ liệu M1.
 - `on_screen_text_vi`: Ngắn gọn, súc tích, tiếng Việt CÓ DẤU ĐẦY ĐỦ, TUYỆT ĐỐI KHÔNG QUÁ 8 TỪ.
-- KHÔNG ĐƯỢC BỊA THÊM thông số, công suất, thời gian bảo hành hay giá bán khác với dữ liệu M1 đã cho.
-- AN TOÀN ĐA NỀN TẢNG (YOUTUBE + FACEBOOK + TIKTOK): TUYỆT ĐỐI KHÔNG nhắc tên sàn TMĐT cụ thể (như "Shopee", "Lazada", "Tiki") trong lời thoại `voiceover_vi` hay phụ đề — chỉ nói trung tính *"gian hàng chính hãng"* để 1 video MP4 đăng được an toàn trên cả TikTok lẫn YouTube/Facebook!
+- AN TOÀN ĐA NỀN TẢNG (YOUTUBE + FACEBOOK + TIKTOK): TUYỆT ĐỐI KHÔNG nhắc tên sàn TMĐT cụ thể (như "Shopee", "Lazada", "Tiki") trong lời thoại `voiceover_vi` hay phụ đề — chỉ nói trung tính *"gian hàng chính hãng"* hoặc *"link chính hãng dưới bình luận"*!
 """.strip()
 
     def _index_m1_entities(
@@ -631,7 +632,7 @@ NHIỆM VỤ CỦA BẠN:
 2. KHẮC PHỤC TRIỆT ĐỂ 100% các lỗi và góp ý trong `rewrite_instructions_for_m2_vi` của M3:
    - Mở bài (Beat 1) phải có Hook giàu hình ảnh thực tế, chạm đúng nỗi đau người dùng.
    - Đầu các Beat 2, 3, 4, 5 BẮT BUỘC có lời dẫn chuyển ý mượt mà, tự nhiên.
-   - BẮT BUỘC nêu bật đầy đủ các điểm sáng (`Ưu điểm nổi bật` & `Thông số chuẩn` từ M1), biến thông số thành lợi ích trải nghiệm thật, độ dài đúng chuẩn format (`85 – 110 từ` nếu `narrative_angle == 'FAST_25S_MICRO_LOOP'`; `135 – 185 từ` cho các format còn lại, trọn vẹn câu chữ).
+   - BẮT BUỘC nêu bật đúng các điểm sáng (`Ưu điểm nổi bật` & `Thông số chuẩn` từ M1), biến thông số thành lợi ích trải nghiệm thực tế khách quan (TUYỆT ĐỐI không bịa đặt thông số, không nói quá/phóng đại như 'tuyệt đối', 'vô đối', 'thần thánh'), độ dài cô đọng đúng chuẩn Reels (`75 – 95 từ` nếu `narrative_angle == 'FAST_25S_MICRO_LOOP'`; `85 – 120 từ` cho các format còn lại, trọn vẹn câu chữ, không dùng mẫu câu 'Khoan vội mua...' hay 'Điểm trừ thực tế là...').
    - Beat 4 (`HONEST_CAVEAT`) nói thẳng nhược điểm thực tế từ M1 nhưng đặt trong ngữ cảnh công bằng, khách quan.
 
 {chr(10).join(critique_blocks)}
@@ -716,13 +717,13 @@ NHIỆM VỤ CỦA BẠN:
         )
 
         system_instruction = (
-            "Bạn là Đạo diễn Kịch bản Short-Video Review Trung Thực (Module M2) cho kênh Faceless 9:16.\n"
+            "Bạn là Biên kịch Short-Video Review Thực Tế & Đa Phong Cách (Module M2) cho kênh 9:16.\n"
             "TRIẾT LÝ CỐT LÕI:\n"
-            "1. KỂ CHUYỆN CUỐN HÚT & NỐI MẠCH MƯỢT MÀ: Mỗi kịch bản phải có Hook mở màn giàu hình ảnh thực tế, có lời dẫn chuyển ý (transition) tự nhiên giữa cả 5 phân cảnh, và biến thông số kỹ thuật khô khan thành trải nghiệm đời thực sống động.\n"
-            "2. KHAI THÁC XỨNG TẦM ĐIỂM SÁNG CỦA SKU: Không viết sơ sài lướt qua! Phải làm nổi bật trọn vẹn các ưu điểm đắt giá (`highlight_pros_vi`) và thông số cốt lõi của SKU đã được M1 tuyển chọn (độ dài linh hoạt 145–195 từ tùy độ dày thông tin của SKU).\n"
-            "3. KHÔNG GƯỢNG ÉP COMBO: Nếu Module M1.5 đã duyệt `COMBO_APPROVED`, hãy viết 1 kịch bản `COMBO_WORKFLOW_SYNERGY` bám sát kịch bản phối hợp của M1.5.\n"
-            "4. CHÍNH XÁC 100% DỮ LIỆU M1 & NHƯỢC ĐIỂM CÔNG TÂM: Mọi tên hãng, model_code, thông số, giá cả phải khớp đúng M1. Phân cảnh `HONEST_CAVEAT` (Beat 4) nói thẳng nhược điểm thật nhưng đặt trong ngữ cảnh khách quan, công bằng.\n"
-            "5. TIẾNG VIỆT CÓ DẤU CHUẨN XÁC & HOOK NGẮN <= 30 KÝ TỰ: Mọi trường văn bản phải viết bằng tiếng Việt CÓ DẤU ĐẦY ĐỦ, câu văn hoàn chỉnh không cụt ý, `hook_title_short_vi` dài từ 10 đến 30 ký tự."
+            "1. ĐA PHONG CÁCH & THOÁT LỐI MÒN 1 MÀU: Mỗi kịch bản phải mang cá tính riêng theo đúng `narrative_angle` được giao (dí dỏm đời thường, thủ thỉ trải nghiệm cầm nắm, thực chiến trực diện, giải ngố khách quan...), lời thoại đi sát hành động vật lý trên hình (`visual_instruction_vi`). CẤM mở đầu bằng 'Khoan vội mua...' hay 'Điểm trừ thực tế là...'.\n"
+            "2. ĐANH GỌN CHUẨN REELS (80–120 TỪ ~ 22–30 GIÂY): Súc tích, đi thẳng trọng tâm, làm bật ngay tên thương hiệu + model và 2–3 thông số/ưu điểm đắt giá nhất mà không rườm rà lê thê.\n"
+            "3. TRUNG THỰC 100%, CẤM CHÉM GIÓ & CẤM NÓI QUÁ: Mọi thông số, chất liệu, công suất, giá bán phải khớp đúng 100% hồ sơ M1 (không tự bịa số liệu). CẤM dùng từ phóng đại/tâng bốc lố ('tuyệt đối', 'vô đối', 'thần thánh', 'chấp hết mọi', 'hoàn hảo 100%'). Phân cảnh `HONEST_CAVEAT` (Beat 4) chia sẻ lưu ý thật một cách tự nhiên, công tâm.\n"
+            "4. KHÔNG GƯỢNG ÉP COMBO: Chỉ viết `COMBO_WORKFLOW_SYNERGY` khi M1.5 duyệt `COMBO_APPROVED`.\n"
+            "5. TIẾNG VIỆT CÓ DẤU ĐẦY ĐỦ 100% & HOOK NGẮN <= 30 KÝ TỰ: Mọi trường văn bản viết tiếng Việt CÓ DẤU ĐẦY ĐỦ chuẩn UTF-8, `hook_title_short_vi` dài 10–30 ký tự."
         )
 
         # Check if running in Targeted Rewrite Mode from M3 QA/QC feedback
